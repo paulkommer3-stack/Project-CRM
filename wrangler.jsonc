@@ -8,13 +8,15 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
-  },
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "project-crm-db",
-      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
-      "migrations_dir": "migrations"
-    }
-  ]
+  }
+  // Bind your D1 database in Cloudflare Dashboard -> Settings -> Bindings (variable name: DB)
+  // after the first deploy succeeds, OR uncomment below with your real D1 database_id:
+  // , "d1_databases": [
+  //   {
+  //     "binding": "DB",
+  //     "database_name": "project-crm-db",
+  //     "database_id": "<your-d1-database-uuid>",
+  //     "migrations_dir": "migrations"
+  //   }
+  // ]
 }
