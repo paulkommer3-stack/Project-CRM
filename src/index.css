@@ -1,0 +1,149 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+@import "leaflet/dist/leaflet.css";
+
+body {
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  overflow-x: hidden;
+}
+
+.font-mono,
+.tabular-nums {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Financial privacy blur */
+body.privacy-blur .sensitive-value {
+  filter: blur(6px);
+  user-select: none;
+  transition: filter 0.2s ease;
+}
+
+/* Automatic 2-minute inactivity screen blur */
+body.inactivity-blur #app-header,
+body.inactivity-blur #app-shell,
+body.inactivity-blur #welcome-screen,
+body.inactivity-blur #record-modal,
+body.inactivity-blur #assistant-drawer {
+  filter: blur(12px);
+  pointer-events: none;
+  user-select: none;
+  transition: filter 0.3s ease;
+}
+
+/* Leaflet alignment */
+.leaflet-container {
+  z-index: 10 !important;
+  font-family: 'Plus Jakarta Sans', sans-serif !important;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 0 !important;
+  box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.15) !important;
+  padding: 0 !important;
+}
+
+.leaflet-popup-content {
+  margin: 0 !important;
+  width: auto !important;
+}
+
+/* Crisp square corners across architectural UI components */
+.crm-sharp [class*="rounded-lg"],
+.crm-sharp [class*="rounded-xl"],
+.crm-sharp [class*="rounded-2xl"],
+.crm-sharp [class*="rounded-md"],
+.crm-sharp .rounded {
+  border-radius: 0 !important;
+}
+
+/* Custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.4);
+  border-radius: 0;
+}
+
+/* Print Styles: Clean single-start report with zero blank leading pages */
+@media print {
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  #login-screen,
+  #app-header,
+  #app-shell,
+  #record-modal,
+  #assistant-drawer,
+  #notification-popover,
+  #toast-container,
+  #inactivity-overlay,
+  .no-print {
+    display: none !important;
+  }
+
+  #print-report-sheet {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  #print-report-sheet table {
+    width: 100% !important;
+    table-layout: auto !important;
+    border-collapse: collapse !important;
+    font-size: 9.5px !important;
+  }
+
+  body.print-portrait #print-report-sheet table {
+    font-size: 8.5px !important;
+  }
+
+  #print-report-sheet thead {
+    display: table-header-group !important;
+  }
+
+  #print-report-sheet tbody {
+    display: table-row-group !important;
+  }
+
+  #print-report-sheet tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #print-report-sheet th,
+  #print-report-sheet td {
+    border: 1px solid #cbd5e1 !important;
+    padding: 4px 6px !important;
+    vertical-align: top !important;
+  }
+
+  #print-report-sheet th {
+    white-space: nowrap !important;
+  }
+
+  #print-report-sheet .print-nowrap {
+    white-space: nowrap !important;
+    width: 1% !important;
+  }
+}

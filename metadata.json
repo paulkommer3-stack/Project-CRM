@@ -1,0 +1,6 @@
+{
+  "name": "Contract CRM",
+  "description": "Architectural & Construction Specification Pipeline CRM for Western Cape leads, active WIP projects, call-offs, site mapping, and executive reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
