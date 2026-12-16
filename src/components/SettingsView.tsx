@@ -21,6 +21,8 @@ interface SettingsViewProps {
   currentUser: CRMUser;
   perms: RolePermissionProfile;
   settings: CRMSettings;
+  isCloudD1?: boolean;
+  usesEnvPasscode?: boolean;
   onAddUser: (user: Omit<CRMUser, 'id'>) => void;
   onUpdateUserField: (userId: string, field: 'name' | 'position', value: string) => void;
   onChangeUserRole: (userId: string, role: UserRole) => void;
@@ -252,6 +254,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   currentUser,
   perms,
   settings,
+  isCloudD1 = false,
+  usesEnvPasscode = false,
   onAddUser,
   onUpdateUserField,
   onChangeUserRole,
@@ -279,6 +283,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [showMapKey, setShowMapKey] = useState(false);
 
   const [newSupplier, setNewSupplier] = useState('');
+  const [nextPasscode, setNextPasscode] = useState('');
 
   const tileCfg = getActiveTileConfig(settings);
 
@@ -681,16 +686,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div>
                 <div className="text-xs font-bold">Admin / Manager Sign-In Passcode</div>
                 <div className="text-[11px] text-slate-400">
-                  Required to sign in as Admin and unlock Settings
+                  {usesEnvPasscode
+                    ? 'Managed via Cloudflare ADMIN_PASSCODE Worker secret'
+                    : 'Required to sign in as Admin and unlock Settings'}
                 </div>
               </div>
-              <input
-                type="text"
-                disabled={!canManage}
-                defaultValue={settings.adminPasscode || '2026'}
-                onBlur={(e) => onUpdateAdminPasscode(e.target.value)}
-                className="w-28 px-3 py-1.5 text-xs font-mono font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center disabled:opacity-60"
-              />
+              {isCloudD1 ? (
+                usesEnvPasscode ? (
+                  <span className="text-[11px] font-bold text-slate-500 px-2.5 py-1 border border-slate-200 dark:border-slate-700">
+                    Env Secret Active
+                  </span>
+                ) : (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      if (!canManage || nextPasscode.trim().length < 4) return;
+                      onUpdateAdminPasscode(nextPasscode.trim());
+                      setNextPasscode('');
+                    }}
+                    className="flex items-center gap-1.5"
+                  >
+                    <input
+                      type="password"
+                      disabled={!canManage}
+                      value={nextPasscode}
+                      onChange={(e) => setNextPasscode(e.target.value)}
+                      placeholder="New passcode"
+                      className="w-28 px-3 py-1.5 text-xs font-mono border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 disabled:opacity-60"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!canManage || nextPasscode.trim().length < 4}
+                      className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                    >
+                      Save
+                    </button>
+                  </form>
+                )
+              ) : (
+                <input
+                  type="text"
+                  disabled={!canManage}
+                  defaultValue={settings.adminPasscode || '2026'}
+                  onBlur={(e) => onUpdateAdminPasscode(e.target.value)}
+                  className="w-28 px-3 py-1.5 text-xs font-mono font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-center disabled:opacity-60"
+                />
+              )}
             </div>
           </div>
         </div>

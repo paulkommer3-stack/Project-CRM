@@ -7,7 +7,15 @@ interface LoginScreenProps {
   requirePasscodeForAdmin: boolean;
   adminPasscode: string;
   customLogo: string;
-  onLogin: (userId: string) => void;
+  isCloudD1?: boolean;
+  hasAdminPasscode?: boolean;
+  usesEnvPasscode?: boolean;
+  d1ConfigError?: string;
+  onLogin: (
+    userId: string,
+    passcode?: string,
+    isInitialClaim?: boolean
+  ) => Promise<string | void> | void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
@@ -15,10 +23,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   requirePasscodeForAdmin,
   adminPasscode,
   customLogo,
+  isCloudD1 = false,
+  hasAdminPasscode = true,
+  usesEnvPasscode = false,
+  d1ConfigError = '',
   onLogin,
 }) => {
   const [selectedUserId, setSelectedUserId] = useState<string>(users[0]?.id || '');
   const [passcode, setPasscode] = useState('');
+  const [confirmPasscode, setConfirmPasscode] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -32,10 +46,40 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const needsPasscode =
     Boolean(isAdminRole) ||
     (Boolean(requirePasscodeForAdmin) && selectedUser?.role === 'Manager');
+  const needsInitialClaim = Boolean(
+    isCloudD1 && needsPasscode && !hasAdminPasscode && !usesEnvPasscode
+  );
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedUser) return;
+    if (!selectedUser || submitting) return;
+
+    if (isCloudD1) {
+      if (needsInitialClaim) {
+        if (passcode.trim().length < 4) {
+          setError('Choose an Admin passcode with at least 4 characters.');
+          return;
+        }
+        if (passcode.trim() !== confirmPasscode.trim()) {
+          setError('Passcodes do not match.');
+          return;
+        }
+      }
+      setSubmitting(true);
+      setError('');
+      try {
+        const errMsg = await onLogin(selectedUser.id, passcode.trim(), needsInitialClaim);
+        if (errMsg) {
+          setError(errMsg);
+          return;
+        }
+        setPasscode('');
+        setConfirmPasscode('');
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
 
     if (needsPasscode) {
       const expected = adminPasscode || '2026';
@@ -47,7 +91,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     setError('');
     setPasscode('');
-    onLogin(selectedUser.id);
+    await onLogin(selectedUser.id);
   };
 
   return (
@@ -79,6 +123,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </p>
         </div>
 
+        {d1ConfigError && (
+          <div className="text-xs font-semibold text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 px-3 py-2.5">
+            {d1ConfigError}
+          </div>
+        )}
+
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label
@@ -105,25 +155,58 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </div>
 
           {needsPasscode && (
-            <div>
-              <label
-                htmlFor="login-passcode"
-                className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5"
-              >
-                {isAdminRole ? 'Admin Passcode (Required)' : 'Manager Passcode'}
-              </label>
-              <input
-                type="password"
-                id="login-passcode"
-                value={passcode}
-                onChange={(e) => setPasscode(e.target.value)}
-                placeholder="Default: 2026"
-                className="w-full px-3.5 py-2.5 text-sm border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-              />
-              <p className="text-[11px] text-slate-400 mt-1">
-                Default passcode is <span className="font-mono font-bold">2026</span> (configurable in
-                Settings).
-              </p>
+            <div className="space-y-3">
+              <div>
+                <label
+                  htmlFor="login-passcode"
+                  className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5"
+                >
+                  {needsInitialClaim
+                    ? 'Set Initial Admin Passcode'
+                    : isAdminRole
+                    ? 'Admin Passcode (Required)'
+                    : 'Manager Passcode'}
+                </label>
+                <input
+                  type="password"
+                  id="login-passcode"
+                  value={passcode}
+                  onChange={(e) => setPasscode(e.target.value)}
+                  placeholder={needsInitialClaim ? 'Minimum 4 characters' : 'Enter passcode'}
+                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+                {!isCloudD1 && (
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Default passcode is <span className="font-mono font-bold">2026</span>{' '}
+                    (configurable in Settings).
+                  </p>
+                )}
+                {needsInitialClaim && (
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    First-time workspace setup: choose an Admin passcode stored securely in
+                    Cloudflare D1.
+                  </p>
+                )}
+              </div>
+
+              {needsInitialClaim && (
+                <div>
+                  <label
+                    htmlFor="login-passcode-confirm"
+                    className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5"
+                  >
+                    Confirm Initial Passcode
+                  </label>
+                  <input
+                    type="password"
+                    id="login-passcode-confirm"
+                    value={confirmPasscode}
+                    onChange={(e) => setConfirmPasscode(e.target.value)}
+                    placeholder="Re-enter passcode"
+                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              )}
             </div>
           )}
 
@@ -135,18 +218,26 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
           <button
             type="submit"
-            className="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-md transition-colors flex items-center justify-center gap-2 cursor-pointer"
+            disabled={submitting}
+            className="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold text-sm shadow-md transition-colors flex items-center justify-center gap-2 cursor-pointer"
           >
-            <span>Sign In to Workspace</span>
+            <span>
+              {submitting
+                ? 'Signing In...'
+                : needsInitialClaim
+                ? 'Save Passcode & Sign In'
+                : 'Sign In to Workspace'}
+            </span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </form>
 
         <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
-          <span>Offline Local-First Engine</span>
+          <span>{isCloudD1 ? 'Cloudflare D1 Edge Sync' : 'Offline Local-First Engine'}</span>
           <span>FY2025 – FY2028 Ready</span>
         </div>
       </div>
     </div>
   );
 };
+

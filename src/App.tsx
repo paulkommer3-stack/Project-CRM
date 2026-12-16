@@ -68,6 +68,17 @@ import { RecordModal } from './components/RecordModal';
 import { AssistantDrawer } from './components/AssistantDrawer';
 import { PrintPreviewModal } from './components/PrintPreviewModal';
 import { WelcomeScreen } from './components/WelcomeScreen';
+import {
+  d1ClaimPasscode,
+  d1FetchState,
+  d1Login,
+  d1Logout,
+  d1SaveState,
+  d1SeedDemoData,
+  d1UpdateAdminPasscode,
+  d1VerifyAdminPasscode,
+  probeD1Bootstrap,
+} from './services/crmApi';
 
 interface ToastItem {
   id: string;
@@ -102,7 +113,15 @@ export default function App() {
   const [settingsPasscodeInput, setSettingsPasscodeInput] = useState('');
   const [settingsPasscodeError, setSettingsPasscodeError] = useState('');
 
+  const [d1Mode, setD1Mode] = useState(false);
+  const [d1Token, setD1Token] = useState<string | null>(null);
+  const [d1HasPasscode, setD1HasPasscode] = useState(true);
+  const [d1UsesEnvPasscode, setD1UsesEnvPasscode] = useState(false);
+  const [d1ConfigError, setD1ConfigError] = useState('');
+
   const inactivityTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextD1SyncRef = useRef(false);
+  const d1SyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -191,10 +210,71 @@ export default function App() {
     }
   }, [userPerms, currentUser?.role, activeTab, canViewTab, getFirstAllowedTab]);
 
-  // Persist state on change
+  // Probe Cloudflare Workers / Pages + D1 backend on startup
   useEffect(() => {
-    saveCRMState(state);
-  }, [state]);
+    let active = true;
+    probeD1Bootstrap().then((res) => {
+      if (!active || !res.available) return;
+      setD1Mode(true);
+      if (res.configError) {
+        setD1ConfigError(res.configError);
+        setState((prev) => ({ ...prev, currentUserId: null }));
+        return;
+      }
+      if (res.bootstrap) {
+        const b = res.bootstrap;
+        setD1ConfigError('');
+        setD1HasPasscode(b.hasAdminPasscode);
+        setD1UsesEnvPasscode(b.usesEnvPasscode);
+        setState((prev) => ({
+          ...prev,
+          currentUserId: null,
+          privacyBlur: true,
+          settings: {
+            ...prev.settings,
+            users: b.users,
+            customLogo: b.customLogo,
+            adminPasscode: '',
+            rolePolicies: mergeRolePolicies({
+              ...prev.settings.rolePolicies,
+              requirePasscodeForAdmin: b.requirePasscodeForAdmin,
+            }),
+          },
+        }));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Persist state on change (localStorage in offline preview, debounced D1 sync when connected)
+  useEffect(() => {
+    if (!d1Mode) {
+      saveCRMState(state);
+      return;
+    }
+    if (!d1Token || !state.currentUserId) return;
+    if (skipNextD1SyncRef.current) {
+      skipNextD1SyncRef.current = false;
+      return;
+    }
+    if (d1SyncTimerRef.current) clearTimeout(d1SyncTimerRef.current);
+    d1SyncTimerRef.current = setTimeout(() => {
+      d1SaveState(d1Token, {
+        projects: state.projects,
+        contacts: state.contacts,
+        tasks: state.tasks,
+        notifications: state.notifications,
+        settings: state.settings,
+      }).catch((err) => {
+        console.warn('Cloudflare D1 sync failed:', err);
+      });
+    }, 350);
+    return () => {
+      if (d1SyncTimerRef.current) clearTimeout(d1SyncTimerRef.current);
+    };
+  }, [state, d1Mode, d1Token]);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -333,7 +413,46 @@ export default function App() {
   );
 
   // Handlers
-  const handleLogin = (userId: string) => {
+  const handleLogin = async (
+    userId: string,
+    passcode?: string,
+    isInitialClaim?: boolean
+  ): Promise<string | void> => {
+    if (d1Mode) {
+      try {
+        const authRes = isInitialClaim
+          ? await d1ClaimPasscode(userId, passcode || '')
+          : await d1Login(userId, passcode);
+        const remote = await d1FetchState(authRes.token);
+        const perms = getRolePermissions(remote.settings, authRes.user.role);
+        skipNextD1SyncRef.current = true;
+        setD1Token(authRes.token);
+        setD1HasPasscode(true);
+        setAdminSessionVerified(authRes.user.role === 'Admin');
+        setSettingsPasscodeInput('');
+        setSettingsPasscodeError('');
+        setState((prev) => ({
+          ...prev,
+          currentUserId: authRes.user.id,
+          privacyBlur: true,
+          projects: remote.projects,
+          contacts: remote.contacts,
+          tasks: remote.tasks,
+          notifications: remote.notifications,
+          settings: remote.settings,
+        }));
+        setActiveTab(getFirstAllowedTab(perms, authRes.user.role));
+        setShowWelcomeScreen(true);
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to sign in.';
+        if ((err as { code?: string })?.code === 'PASSCODE_UNCLAIMED') {
+          setD1HasPasscode(false);
+        }
+        return msg;
+      }
+    }
+
     const user = state.settings.users.find((u) => u.id === userId) || state.settings.users[0];
     if (!user) return;
     const perms = getRolePermissions(state.settings, user.role);
@@ -346,6 +465,11 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    if (d1Mode && d1Token) {
+      void d1Logout(d1Token);
+      setD1Token(null);
+    }
+    if (d1SyncTimerRef.current) clearTimeout(d1SyncTimerRef.current);
     unlockInactivityScreen(true);
     setAssistantOpen(false);
     setModalOpen(false);
@@ -925,6 +1049,10 @@ export default function App() {
           )}
           adminPasscode={state.settings.adminPasscode}
           customLogo={state.settings.customLogo}
+          isCloudD1={d1Mode}
+          hasAdminPasscode={d1HasPasscode}
+          usesEnvPasscode={d1UsesEnvPasscode}
+          d1ConfigError={d1ConfigError}
           onLogin={handleLogin}
         />
       </div>
@@ -1517,12 +1645,20 @@ export default function App() {
                 </div>
 
                 <form
-                  onSubmit={(e) => {
+                  onSubmit={async (e) => {
                     e.preventDefault();
-                    const expected = state.settings.adminPasscode || '2026';
-                    if (settingsPasscodeInput.trim() !== expected) {
-                      setSettingsPasscodeError('Incorrect Admin passcode.');
-                      return;
+                    if (d1Mode && d1Token) {
+                      const ok = await d1VerifyAdminPasscode(d1Token, settingsPasscodeInput);
+                      if (!ok) {
+                        setSettingsPasscodeError('Incorrect Admin passcode.');
+                        return;
+                      }
+                    } else {
+                      const expected = state.settings.adminPasscode || '2026';
+                      if (settingsPasscodeInput.trim() !== expected) {
+                        setSettingsPasscodeError('Incorrect Admin passcode.');
+                        return;
+                      }
                     }
                     setSettingsPasscodeError('');
                     setSettingsPasscodeInput('');
@@ -1579,12 +1715,24 @@ export default function App() {
                 currentUser={currentUser}
                 perms={userPerms}
                 settings={state.settings}
+                isCloudD1={d1Mode}
+                usesEnvPasscode={d1UsesEnvPasscode}
                 onAddUser={handleAddUser}
                 onUpdateUserField={handleUpdateUserField}
                 onChangeUserRole={handleChangeUserRole}
                 onRemoveUser={handleRemoveUser}
-                onUpdateAdminPasscode={(val) => {
+                onUpdateAdminPasscode={async (val) => {
                 if (!userPerms.manageSettingsAndUsers) return;
+                if (d1Mode && d1Token) {
+                  try {
+                    await d1UpdateAdminPasscode(d1Token, val);
+                    setD1HasPasscode(true);
+                    showToast('Admin passcode updated in Cloudflare D1');
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : 'Failed to update passcode');
+                  }
+                  return;
+                }
                 setState((prev) => ({
                   ...prev,
                   settings: { ...prev.settings, adminPasscode: val.trim() || '2026' },
@@ -1660,7 +1808,11 @@ export default function App() {
                   showToast('JSON backup export is disabled for your role.');
                   return;
                 }
-                const blob = new Blob([JSON.stringify(state, null, 2)], {
+                const sanitized = {
+                  ...state,
+                  settings: { ...state.settings, adminPasscode: '' },
+                };
+                const blob = new Blob([JSON.stringify(sanitized, null, 2)], {
                   type: 'application/json',
                 });
                 const url = URL.createObjectURL(blob);
@@ -1671,8 +1823,26 @@ export default function App() {
                 URL.revokeObjectURL(url);
                 showToast('JSON workspace backup exported');
               }}
-              onResetDemo={() => {
+              onResetDemo={async () => {
                 if (!userPerms.manageSettingsAndUsers) return;
+                if (d1Mode && d1Token) {
+                  try {
+                    const seeded = await d1SeedDemoData(d1Token);
+                    skipNextD1SyncRef.current = true;
+                    setState((prev) => ({
+                      ...prev,
+                      projects: seeded.projects,
+                      contacts: seeded.contacts,
+                      tasks: seeded.tasks,
+                      notifications: seeded.notifications,
+                      settings: seeded.settings,
+                    }));
+                    showToast('Restored 100 fresh demo records in Cloudflare D1');
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : 'Unable to reset D1 demo data');
+                  }
+                  return;
+                }
                 const def = createDefaultState(state.settings);
                 setState({
                   ...def,
