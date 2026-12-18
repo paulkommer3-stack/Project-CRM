@@ -155,6 +155,9 @@ export interface RolePolicies {
 }
 
 export interface CRMSettings {
+  workspaceName?: string;
+  workspaceSubtitle?: string;
+  setupCompleted?: boolean;
   suppliers: string[];
   users: CRMUser[];
   adminPasscode: string;

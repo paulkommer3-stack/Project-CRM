@@ -72,6 +72,9 @@ CREATE TABLE IF NOT EXISTS crm_notifications (
 
 CREATE TABLE IF NOT EXISTS crm_settings (
   id TEXT PRIMARY KEY,
+  workspace_name TEXT NOT NULL DEFAULT 'Contract CRM',
+  workspace_subtitle TEXT NOT NULL DEFAULT 'Commercial Specification & Contract Pipeline',
+  setup_completed INTEGER NOT NULL DEFAULT 0,
   suppliers_json TEXT NOT NULL DEFAULT '[]',
   custom_logo TEXT NOT NULL DEFAULT '',
   map_provider TEXT NOT NULL DEFAULT 'osm',

@@ -61,6 +61,7 @@ import {
   mergeRolePolicies,
   normalizeProjectTeamMembers,
   normalizeTaskAssignees,
+  parseBackupState,
   saveCRMState,
   WC_LOCATIONS,
 } from './data/crmData';
@@ -77,6 +78,7 @@ import { RecordModal } from './components/RecordModal';
 import { AssistantDrawer } from './components/AssistantDrawer';
 import { PrintPreviewModal } from './components/PrintPreviewModal';
 import { WelcomeScreen } from './components/WelcomeScreen';
+import { SetupWizard, type SetupWizardResult } from './components/SetupWizard';
 import {
   d1ClaimPasscode,
   d1FetchState,
@@ -125,6 +127,10 @@ export default function App() {
   );
   const [adminSessionVerified, setAdminSessionVerified] = useState(false);
   const [showWelcomeScreen, setShowWelcomeScreen] = useState(false);
+  const [setupWizardOnboardingOpen, setSetupWizardOnboardingOpen] = useState<boolean>(
+    () => !state.settings.setupCompleted
+  );
+  const [setupWizardModalOpen, setSetupWizardModalOpen] = useState(false);
   const [settingsPasscodeInput, setSettingsPasscodeInput] = useState('');
   const [settingsPasscodeError, setSettingsPasscodeError] = useState('');
 
@@ -241,12 +247,21 @@ export default function App() {
         setD1ConfigError('');
         setD1HasPasscode(b.hasAdminPasscode);
         setD1UsesEnvPasscode(b.usesEnvPasscode);
+        setSetupWizardOnboardingOpen(
+          Boolean(!b.setupCompleted && !b.hasAdminPasscode && !b.usesEnvPasscode)
+        );
         setState((prev) => ({
           ...prev,
           currentUserId: null,
           privacyBlur: true,
           settings: {
             ...prev.settings,
+            workspaceName: b.workspaceName || prev.settings.workspaceName || 'Contract CRM',
+            workspaceSubtitle:
+              b.workspaceSubtitle ||
+              prev.settings.workspaceSubtitle ||
+              'Commercial Specification & Contract Pipeline',
+            setupCompleted: Boolean(b.setupCompleted),
             users: b.users,
             customLogo: b.customLogo,
             adminPasscode: '',
@@ -526,9 +541,129 @@ export default function App() {
     setNotificationsOpen(false);
     setAdminSessionVerified(false);
     setShowWelcomeScreen(false);
+    setSetupWizardModalOpen(false);
     setSettingsPasscodeInput('');
     setSettingsPasscodeError('');
     setState((prev) => ({ ...prev, currentUserId: null, privacyBlur: true }));
+  };
+
+  const handleCompleteSetupWizard = async (
+    result: SetupWizardResult,
+    fromOnboarding: boolean
+  ) => {
+    const primaryAdmin =
+      result.users.find((u) => u.role === 'Admin') || result.users[0];
+
+    const nextSettings: CRMSettings = {
+      ...state.settings,
+      workspaceName: result.workspaceName,
+      workspaceSubtitle: result.workspaceSubtitle,
+      setupCompleted: true,
+      customLogo: result.customLogo,
+      suppliers: result.suppliers,
+      users: result.users,
+      mapProvider: result.mapProvider,
+      mapApiKey: result.mapApiKey,
+      mapStyle: result.mapStyle,
+      mapCustomUrl: result.mapCustomUrl,
+      adminPasscode:
+        d1Mode
+          ? ''
+          : result.adminPasscode && result.adminPasscode.length >= 4
+          ? result.adminPasscode
+          : state.settings.adminPasscode || '2026',
+      rolePolicies: mergeRolePolicies({
+        ...state.settings.rolePolicies,
+        requirePasscodeForAdmin: result.requirePasscodeForAdmin,
+      }),
+    };
+
+    if (fromOnboarding) {
+      if (d1Mode) {
+        if (!d1HasPasscode && !d1UsesEnvPasscode) {
+          const authRes = await d1ClaimPasscode(
+            primaryAdmin.id,
+            result.adminPasscode || ''
+          );
+          await d1SaveState(authRes.token, {
+            projects: state.projects,
+            contacts: state.contacts,
+            tasks: state.tasks,
+            notifications: state.notifications,
+            settings: nextSettings,
+          });
+          skipNextD1SyncRef.current = true;
+          setD1Token(authRes.token);
+          setD1HasPasscode(true);
+          setAdminSessionVerified(true);
+          setSetupWizardOnboardingOpen(false);
+          setState((prev) => ({
+            ...prev,
+            darkMode: result.darkMode,
+            currentUserId: authRes.user.id,
+            privacyBlur: true,
+            settings: nextSettings,
+          }));
+          const perms = getRolePermissions(nextSettings, authRes.user.role);
+          setActiveTab(getFirstAllowedTab(perms, authRes.user.role));
+          setShowWelcomeScreen(true);
+          showToast('Customer setup completed');
+          return;
+        }
+        setSetupWizardOnboardingOpen(false);
+        setState((prev) => ({
+          ...prev,
+          darkMode: result.darkMode,
+          settings: nextSettings,
+        }));
+        showToast('Customer setup saved');
+        return;
+      }
+
+      const perms = getRolePermissions(nextSettings, primaryAdmin.role);
+      setAdminSessionVerified(true);
+      setSetupWizardOnboardingOpen(false);
+      setState((prev) => ({
+        ...prev,
+        darkMode: result.darkMode,
+        currentUserId: primaryAdmin.id,
+        privacyBlur: true,
+        settings: nextSettings,
+      }));
+      setActiveTab(getFirstAllowedTab(perms, primaryAdmin.role));
+      setShowWelcomeScreen(true);
+      showToast('Customer setup completed');
+      return;
+    }
+
+    if (d1Mode && d1Token) {
+      if (result.adminPasscode && result.adminPasscode.length >= 4 && !d1UsesEnvPasscode) {
+        await d1UpdateAdminPasscode(d1Token, result.adminPasscode);
+        setD1HasPasscode(true);
+      }
+      await d1SaveState(d1Token, {
+        projects: state.projects,
+        contacts: state.contacts,
+        tasks: state.tasks,
+        notifications: state.notifications,
+        settings: nextSettings,
+      });
+      skipNextD1SyncRef.current = true;
+    }
+
+    const activeAdminId =
+      currentUser && result.users.some((u) => u.id === currentUser.id)
+        ? currentUser.id
+        : primaryAdmin.id;
+
+    setSetupWizardModalOpen(false);
+    setState((prev) => ({
+      ...prev,
+      darkMode: result.darkMode,
+      currentUserId: activeAdminId,
+      settings: nextSettings,
+    }));
+    showToast('Customer setup updated');
   };
 
   const handleSwitchTab = (tabId: TabId) => {
@@ -802,8 +937,8 @@ export default function App() {
           id: 't_' + Date.now(),
           text,
           dueDate: dueDate || defaultDue,
-          assignee: currentUser?.name || 'Nureesha',
-          assignees: [currentUser?.name || 'Nureesha'],
+          assignee: currentUser?.name || 'Administrator',
+          assignees: [currentUser?.name || 'Administrator'],
           priority: 'Normal',
           source: 'Manual',
           done: false,
@@ -1196,10 +1331,52 @@ export default function App() {
   };
 
   if (!currentUser || !userPerms) {
+    if (setupWizardOnboardingOpen && (!d1Mode || (!d1HasPasscode && !d1UsesEnvPasscode))) {
+      return (
+        <div className={`crm-sharp ${state.darkMode ? 'dark' : ''}`}>
+          <SetupWizard
+            mode="onboarding"
+            settings={state.settings}
+            darkMode={Boolean(state.darkMode)}
+            isCloudD1={d1Mode}
+            hasAdminPasscode={d1HasPasscode}
+            usesEnvPasscode={d1UsesEnvPasscode}
+            onComplete={(res) => handleCompleteSetupWizard(res, true)}
+            onImportBackupRaw={
+              !d1Mode
+                ? async (rawJson) => {
+                    const parsed = parseBackupState(rawJson, state, null);
+                    if (!parsed.ok) return { ok: false, error: parsed.error };
+                    setSetupWizardOnboardingOpen(false);
+                    setState({
+                      ...parsed.state,
+                      currentUserId: null,
+                    });
+                    showToast(
+                      `Backup imported (${parsed.summary.recordsCount} records, ${parsed.summary.contactsCount} contacts, ${parsed.summary.tasksCount} tasks)`
+                    );
+                    return { ok: true };
+                  }
+                : undefined
+            }
+            onSkipOrClose={() => {
+              setSetupWizardOnboardingOpen(false);
+              setState((prev) => ({
+                ...prev,
+                settings: { ...prev.settings, setupCompleted: true },
+              }));
+            }}
+          />
+        </div>
+      );
+    }
+
     return (
       <div className="crm-sharp">
         <LoginScreen
           users={state.settings.users}
+          workspaceName={state.settings.workspaceName}
+          workspaceSubtitle={state.settings.workspaceSubtitle}
           requirePasscodeForAdmin={Boolean(
             (state.settings.rolePolicies || DEFAULT_ROLE_POLICIES).requirePasscodeForAdmin
           )}
@@ -1209,6 +1386,13 @@ export default function App() {
           hasAdminPasscode={d1HasPasscode}
           usesEnvPasscode={d1UsesEnvPasscode}
           d1ConfigError={d1ConfigError}
+          showSetupWizardButton={
+            !d1Mode &&
+            state.projects.length === 0 &&
+            state.contacts.length === 0 &&
+            state.tasks.length === 0
+          }
+          onOpenSetupWizard={() => setSetupWizardOnboardingOpen(true)}
           onLogin={handleLogin}
         />
       </div>
@@ -1234,6 +1418,7 @@ export default function App() {
         <WelcomeScreen
           currentUser={currentUser}
           perms={userPerms}
+          workspaceName={state.settings.workspaceName}
           customLogo={state.settings.customLogo}
           darkMode={Boolean(state.darkMode)}
           isMobileOrTablet={isMobileOrTablet}
@@ -1323,7 +1508,7 @@ export default function App() {
                 </div>
               )}
               <div className="font-black text-lg sm:text-xl tracking-tight text-slate-900 dark:text-white leading-tight whitespace-nowrap">
-                Contract CRM
+                {state.settings.workspaceName || 'Contract CRM'}
               </div>
             </div>
           </div>
@@ -1796,6 +1981,7 @@ export default function App() {
             <DashboardView
               currentUser={currentUser}
               perms={userPerms}
+              workspaceSubtitle={state.settings.workspaceSubtitle}
               visibleActiveRecords={visibleActiveRecords}
               visibleAllRecords={visibleAllRecords}
               visibleTasks={visibleTasks}
@@ -2094,11 +2280,105 @@ export default function App() {
                 URL.revokeObjectURL(url);
                 showToast('JSON workspace backup exported');
               }}
+              onImportBackup={async (rawJson, adminPasscode) => {
+                if (!currentUser || currentUser.role !== 'Admin' || !userPerms.manageSettingsAndUsers) {
+                  return {
+                    ok: false,
+                    error: 'Only an Administrator can import workspace backups.',
+                  };
+                }
+                const trimmed = adminPasscode.trim();
+                if (!trimmed) {
+                  return { ok: false, error: 'Administrator passcode is required.' };
+                }
+
+                const parsedBackup = parseBackupState(rawJson, state, currentUser);
+                if (!parsedBackup.ok) {
+                  return { ok: false, error: parsedBackup.error };
+                }
+
+                if (d1Mode && d1Token) {
+                  const verified = await d1VerifyAdminPasscode(d1Token, trimmed);
+                  if (!verified) {
+                    return { ok: false, error: 'Incorrect Administrator passcode.' };
+                  }
+                  try {
+                    await d1SaveState(d1Token, {
+                      projects: parsedBackup.state.projects,
+                      contacts: parsedBackup.state.contacts,
+                      tasks: parsedBackup.state.tasks,
+                      notifications: parsedBackup.state.notifications,
+                      settings: parsedBackup.state.settings,
+                    });
+                    skipNextD1SyncRef.current = true;
+                  } catch (err) {
+                    return {
+                      ok: false,
+                      error:
+                        err instanceof Error
+                          ? err.message
+                          : 'Failed to sync imported backup to Cloudflare D1.',
+                    };
+                  }
+                } else {
+                  const expected = state.settings.adminPasscode || '2026';
+                  if (trimmed !== expected) {
+                    return { ok: false, error: 'Incorrect Administrator passcode.' };
+                  }
+                }
+
+                setState(parsedBackup.state);
+                showToast(
+                  `Backup imported (${parsedBackup.summary.recordsCount} records, ${parsedBackup.summary.contactsCount} contacts, ${parsedBackup.summary.tasksCount} tasks)`
+                );
+                return { ok: true };
+              }}
+              onPreviewBackup={(rawJson) => {
+                const res = parseBackupState(rawJson, state, currentUser);
+                if (!res.ok) return { ok: false, error: res.error };
+                return { ok: true, summary: res.summary };
+              }}
+              onOpenSetupWizard={() => setSetupWizardModalOpen(true)}
               onSwitchTab={handleSwitchTab}
             />
             ))}
         </main>
       </div>
+
+      {setupWizardModalOpen &&
+        currentUser.role === 'Admin' &&
+        userPerms.manageSettingsAndUsers && (
+          <SetupWizard
+            mode="modal"
+            settings={state.settings}
+            darkMode={Boolean(state.darkMode)}
+            isCloudD1={d1Mode}
+            hasAdminPasscode={d1HasPasscode}
+            usesEnvPasscode={d1UsesEnvPasscode}
+            onComplete={(res) => handleCompleteSetupWizard(res, false)}
+            onImportBackupRaw={async (rawJson) => {
+              const parsed = parseBackupState(rawJson, state, currentUser);
+              if (!parsed.ok) return { ok: false, error: parsed.error };
+              if (d1Mode && d1Token) {
+                await d1SaveState(d1Token, {
+                  projects: parsed.state.projects,
+                  contacts: parsed.state.contacts,
+                  tasks: parsed.state.tasks,
+                  notifications: parsed.state.notifications,
+                  settings: parsed.state.settings,
+                });
+                skipNextD1SyncRef.current = true;
+              }
+              setSetupWizardModalOpen(false);
+              setState(parsed.state);
+              showToast(
+                `Backup imported (${parsed.summary.recordsCount} records, ${parsed.summary.contactsCount} contacts, ${parsed.summary.tasksCount} tasks)`
+              );
+              return { ok: true };
+            }}
+            onSkipOrClose={() => setSetupWizardModalOpen(false)}
+          />
+        )}
 
       {/* ==================== RECORD MODAL ==================== */}
       <RecordModal

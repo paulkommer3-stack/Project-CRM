@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, Rocket } from 'lucide-react';
 import type { CRMUser } from '../types/crm';
 
 interface LoginScreenProps {
   users: CRMUser[];
+  workspaceName?: string;
+  workspaceSubtitle?: string;
   requirePasscodeForAdmin: boolean;
   adminPasscode: string;
   customLogo: string;
@@ -11,6 +13,8 @@ interface LoginScreenProps {
   hasAdminPasscode?: boolean;
   usesEnvPasscode?: boolean;
   d1ConfigError?: string;
+  showSetupWizardButton?: boolean;
+  onOpenSetupWizard?: () => void;
   onLogin: (
     userId: string,
     passcode?: string,
@@ -20,6 +24,8 @@ interface LoginScreenProps {
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   users,
+  workspaceName = 'Contract CRM',
+  workspaceSubtitle = 'Commercial Specification & Contract Pipeline',
   requirePasscodeForAdmin,
   adminPasscode,
   customLogo,
@@ -27,6 +33,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   hasAdminPasscode = true,
   usesEnvPasscode = false,
   d1ConfigError = '',
+  showSetupWizardButton = false,
+  onOpenSetupWizard,
   onLogin,
 }) => {
   const [selectedUserId, setSelectedUserId] = useState<string>(users[0]?.id || '');
@@ -116,10 +124,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             )}
           </div>
           <h1 className="text-xl font-black tracking-tight text-slate-900 dark:text-white">
-            Contract CRM
+            {workspaceName || 'Contract CRM'}
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Architectural &amp; Construction Specification Pipeline
+            {workspaceSubtitle || 'Commercial Specification & Contract Pipeline'}
           </p>
         </div>
 
@@ -231,6 +239,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <ArrowRight className="w-4 h-4" />
           </button>
         </form>
+
+        {showSetupWizardButton && onOpenSetupWizard && (
+          <button
+            type="button"
+            onClick={onOpenSetupWizard}
+            className="w-full py-2.5 px-4 border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/70 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <Rocket className="w-3.5 h-3.5" />
+            <span>Launch Customer Setup Wizard</span>
+          </button>
+        )}
 
         <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
           <span>{isCloudD1 ? 'Cloudflare D1 Edge Sync' : 'Offline Local-First Engine'}</span>

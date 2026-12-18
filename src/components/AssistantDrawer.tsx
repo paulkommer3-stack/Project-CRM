@@ -399,7 +399,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
       sender: 'assistant',
       kind: 'help',
       text: introText || 'Here is what I can help you look up or prepare:',
-      hint: 'You can search by project ref, client, supplier (e.g. Hulamin, Swartland), month ("October 2026 supply"), contact name, or request printable reports.',
+      hint: 'You can search by project ref, client, supplier name, month ("October 2026 supply"), contact name, or request printable reports.',
       followUps: prompts.slice(0, 6),
     };
   };

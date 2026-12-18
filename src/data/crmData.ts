@@ -16,8 +16,8 @@ import type {
   ViewScope,
 } from '../types/crm';
 
-export const STORAGE_KEY = 'lattice_crm_wc_v11';
-export const PREV_STORAGE_KEY = 'lattice_crm_wc_v10';
+export const STORAGE_KEY = 'lattice_crm_wc_v12';
+export const PREV_STORAGE_KEY = 'lattice_crm_wc_v11';
 export const INACTIVITY_TIMEOUT_MS = 2 * 60 * 1000;
 export const FINANCIAL_UNBLUR_TIMEOUT_MS = 3 * 60 * 1000;
 
@@ -266,32 +266,48 @@ export function getRolePermissions(settings: CRMSettings, role: UserRole): RoleP
 }
 
 export const DEFAULT_USERS: CRMUser[] = [
-  { id: 'u1', name: 'Nureesha', role: 'Admin', position: 'Regional Specification Manager' },
-  { id: 'u2', name: 'Leanne', role: 'Manager', position: 'Commercial Sales Manager' },
-  { id: 'u3', name: 'Nabeelah', role: 'Sales Rep', position: 'Senior Architectural Consultant' },
-  { id: 'u4', name: 'Jeff', role: 'Sales Rep', position: 'Specification Consultant — Winelands' },
-  { id: 'u5', name: 'Duane', role: 'Sales Rep', position: 'Project & Contractor Consultant' },
-  { id: 'u6', name: 'Marshall', role: 'Sales Rep', position: 'Facade & Acoustic Specialist' },
-  { id: 'u7', name: 'Taryn', role: 'Receptionist', position: 'Front Desk & Client Coordinator' },
+  { id: 'u_admin', name: 'Administrator', role: 'Admin', position: 'System Administrator' },
 ];
 
-export const DEFAULT_SUPPLIERS: string[] = [
+export const DEFAULT_SUPPLIERS: string[] = [];
+
+const DEMO_RECORD_ID_RE = /^rec_([1-9]\d?|100)$/;
+const DEMO_CONTACT_ID_RE = /^c[1-7]$/;
+const DEMO_TASK_ID_RE = /^t([1-9]|1[0-3])$/;
+const DEMO_NOTIFICATION_ID_RE = /^n[12]$/;
+const LEGACY_DEMO_USER_KEYS = new Set([
+  'u1:nureesha',
+  'u2:leanne',
+  'u3:nabeelah',
+  'u4:jeff',
+  'u5:duane',
+  'u6:marshall',
+  'u7:taryn',
+]);
+const LEGACY_DEMO_SUPPLIERS = new Set([
   'Saint-Gobain Gyproc',
   'Pelican Systems',
   'Isoboard Insulation',
   'Owens Corning SA',
   'PG Building Glass',
   'Hulamin Extrusions',
-];
+]);
 
-const DEMO_RECORD_ID_RE = /^rec_([1-9]\d?|100)$/;
-const DEMO_CONTACT_ID_RE = /^c[1-7]$/;
-const DEMO_TASK_ID_RE = /^t([1-9]|1[0-3])$/;
-const DEMO_NOTIFICATION_ID_RE = /^n[12]$/;
+function isOnlyLegacyDemoUsers(users: CRMUser[]): boolean {
+  if (!Array.isArray(users) || users.length === 0) return false;
+  return users.every((u) =>
+    LEGACY_DEMO_USER_KEYS.has(`${String(u.id || '').trim()}:${String(u.name || '').trim().toLowerCase()}`)
+  );
+}
+
+function isOnlyLegacyDemoSuppliers(suppliers: string[]): boolean {
+  if (!Array.isArray(suppliers) || suppliers.length === 0) return false;
+  return suppliers.every((s) => LEGACY_DEMO_SUPPLIERS.has(String(s || '').trim()));
+}
 
 export function createDefaultState(customSettings?: CRMSettings): CRMState {
   const activeSuppliers =
-    customSettings?.suppliers?.length ? [...customSettings.suppliers] : [...DEFAULT_SUPPLIERS];
+    Array.isArray(customSettings?.suppliers) ? [...customSettings.suppliers] : [...DEFAULT_SUPPLIERS];
   const activeUsers =
     customSettings?.users?.length ? [...customSettings.users] : [...DEFAULT_USERS];
   return {
@@ -306,11 +322,18 @@ export function createDefaultState(customSettings?: CRMSettings): CRMState {
     settings: customSettings
       ? {
           ...customSettings,
+          workspaceName: customSettings.workspaceName || 'Contract CRM',
+          workspaceSubtitle:
+            customSettings.workspaceSubtitle || 'Commercial Specification & Contract Pipeline',
+          setupCompleted: Boolean(customSettings.setupCompleted),
           suppliers: activeSuppliers,
           users: activeUsers,
           rolePolicies: mergeRolePolicies(customSettings.rolePolicies),
         }
       : {
+          workspaceName: 'Contract CRM',
+          workspaceSubtitle: 'Commercial Specification & Contract Pipeline',
+          setupCompleted: false,
           suppliers: [...DEFAULT_SUPPLIERS],
           users: [...DEFAULT_USERS],
           adminPasscode: '2026',
@@ -363,13 +386,17 @@ function normalizeLoadedState(parsed: Partial<CRMState>, stripDemoIds: boolean):
     settings: {
       ...def.settings,
       ...(parsed.settings || {}),
+      workspaceName: String(parsed.settings?.workspaceName || '').trim() || 'Contract CRM',
+      workspaceSubtitle:
+        String(parsed.settings?.workspaceSubtitle || '').trim() ||
+        'Commercial Specification & Contract Pipeline',
       rolePolicies: mergeRolePolicies(parsed.settings?.rolePolicies),
     },
   };
   if (!Array.isArray(merged.settings.users) || !merged.settings.users.length) {
     merged.settings.users = [...DEFAULT_USERS];
   }
-  if (!Array.isArray(merged.settings.suppliers) || !merged.settings.suppliers.length) {
+  if (!Array.isArray(merged.settings.suppliers)) {
     merged.settings.suppliers = [...DEFAULT_SUPPLIERS];
   }
 
@@ -420,6 +447,31 @@ function normalizeLoadedState(parsed: Partial<CRMState>, stripDemoIds: boolean):
     ? rawNotifications.filter((n) => n && !DEMO_NOTIFICATION_ID_RE.test(String(n.id || '')))
     : rawNotifications;
 
+  const hasUserRecords =
+    merged.projects.length > 0 || merged.contacts.length > 0 || merged.tasks.length > 0;
+
+  if (stripDemoIds && !hasUserRecords) {
+    if (isOnlyLegacyDemoUsers(merged.settings.users)) {
+      merged.settings.users = [...DEFAULT_USERS];
+      merged.currentUserId = null;
+    }
+    if (isOnlyLegacyDemoSuppliers(merged.settings.suppliers)) {
+      merged.settings.suppliers = [...DEFAULT_SUPPLIERS];
+    }
+  }
+
+  if (typeof parsed.settings?.setupCompleted === 'boolean') {
+    merged.settings.setupCompleted = parsed.settings.setupCompleted;
+  } else {
+    merged.settings.setupCompleted =
+      hasUserRecords ||
+      !isOnlyLegacyDemoUsers(merged.settings.users) &&
+        (merged.settings.users.length > 1 ||
+          merged.settings.users[0]?.id !== 'u_admin' ||
+          merged.settings.suppliers.length > 0 ||
+          Boolean(merged.settings.customLogo));
+  }
+
   return merged;
 }
 
@@ -431,9 +483,11 @@ export function loadCRMState(): CRMState {
       return normalizeLoadedState(parsed, false);
     }
 
-    // Migrate from v10 (or v9) while stripping all seeded demo records/contacts/tasks/notifications
+    // Migrate from v11 / v10 / v9 while stripping all legacy demo content
     const prevRaw =
-      localStorage.getItem(PREV_STORAGE_KEY) || localStorage.getItem('lattice_crm_wc_v9');
+      localStorage.getItem(PREV_STORAGE_KEY) ||
+      localStorage.getItem('lattice_crm_wc_v10') ||
+      localStorage.getItem('lattice_crm_wc_v9');
     if (prevRaw) {
       const prev = JSON.parse(prevRaw) as Partial<CRMState>;
       const migrated = normalizeLoadedState(prev, true);
@@ -452,6 +506,97 @@ export function saveCRMState(state: CRMState): void {
   } catch (e) {
     console.warn('Unable to persist state:', e);
   }
+}
+
+export interface BackupSummary {
+  recordsCount: number;
+  contactsCount: number;
+  tasksCount: number;
+  notificationsCount: number;
+  suppliersCount: number;
+  usersCount: number;
+  demoItemsRemovedCount: number;
+}
+
+export function parseBackupState(
+  rawJson: string,
+  currentState: CRMState,
+  activeUser?: CRMUser | null
+):
+  | { ok: true; state: CRMState; summary: BackupSummary }
+  | { ok: false; error: string } {
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(rawJson);
+  } catch {
+    return { ok: false, error: 'Selected file is not valid JSON.' };
+  }
+
+  if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+    return { ok: false, error: 'This file is not a valid Contract CRM backup.' };
+  }
+
+  const parsed = parsedRaw as Partial<CRMState>;
+  const hasCoreSection =
+    Array.isArray(parsed.projects) ||
+    Array.isArray(parsed.contacts) ||
+    Array.isArray(parsed.tasks) ||
+    (parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings));
+
+  if (!hasCoreSection) {
+    return { ok: false, error: 'Backup file is missing CRM records, contacts, tasks, or settings.' };
+  }
+
+  const rawRecordsCount = Array.isArray(parsed.projects) ? parsed.projects.length : 0;
+  const rawContactsCount = Array.isArray(parsed.contacts) ? parsed.contacts.length : 0;
+  const rawTasksCount = Array.isArray(parsed.tasks) ? parsed.tasks.length : 0;
+  const rawNotifsCount = Array.isArray(parsed.notifications) ? parsed.notifications.length : 0;
+
+  // Strip any legacy demo records, contacts, tasks, notifications, and uncustomized demo users/suppliers on import
+  const normalized = normalizeLoadedState(parsed, true);
+
+  const demoItemsRemovedCount =
+    Math.max(0, rawRecordsCount - normalized.projects.length) +
+    Math.max(0, rawContactsCount - normalized.contacts.length) +
+    Math.max(0, rawTasksCount - normalized.tasks.length) +
+    Math.max(0, rawNotifsCount - normalized.notifications.length);
+
+  const nextUsers = [...normalized.settings.users];
+  if (activeUser && !nextUsers.some((u) => u.id === activeUser.id)) {
+    nextUsers.unshift({ ...activeUser });
+  }
+
+  const nextState: CRMState = {
+    ...normalized,
+    currentUserId: currentState.currentUserId,
+    darkMode: typeof parsed.darkMode === 'boolean' ? parsed.darkMode : currentState.darkMode,
+    privacyBlur: currentState.privacyBlur,
+    reportOrientation:
+      parsed.reportOrientation === 'landscape' || parsed.reportOrientation === 'portrait'
+        ? parsed.reportOrientation
+        : currentState.reportOrientation,
+    settings: {
+      ...normalized.settings,
+      users: nextUsers,
+      setupCompleted: true,
+      // Never overwrite or erase the active Administrator passcode from an exported backup
+      adminPasscode: currentState.settings.adminPasscode || '2026',
+    },
+  };
+
+  return {
+    ok: true,
+    state: nextState,
+    summary: {
+      recordsCount: nextState.projects.length,
+      contactsCount: nextState.contacts.length,
+      tasksCount: nextState.tasks.length,
+      notificationsCount: nextState.notifications.length,
+      suppliersCount: nextState.settings.suppliers.length,
+      usersCount: nextState.settings.users.length,
+      demoItemsRemovedCount,
+    },
+  };
 }
 
 export function formatZAR(amount: number | string | undefined): string {

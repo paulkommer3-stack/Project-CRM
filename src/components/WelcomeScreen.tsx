@@ -20,6 +20,7 @@ import type { CRMUser, RecordType, RolePermissionProfile, TabId } from '../types
 interface WelcomeScreenProps {
   currentUser: CRMUser;
   perms: RolePermissionProfile;
+  workspaceName?: string;
   customLogo: string;
   darkMode: boolean;
   isMobileOrTablet: boolean;
@@ -70,6 +71,7 @@ function getTimeGreeting(): string {
 export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   currentUser,
   perms,
+  workspaceName = 'Contract CRM',
   customLogo,
   darkMode,
   isMobileOrTablet,
@@ -310,7 +312,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
               />
             )}
             <span className="font-black text-lg tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-              Contract CRM
+              {workspaceName || 'Contract CRM'}
             </span>
           </div>
 
@@ -357,8 +359,8 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             </h1>
 
             <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed">
-              Welcome to Contract CRM. Pick a suggested workflow below to jump right in, or go
-              straight to your {TAB_LABELS[defaultTab].toLowerCase()}.
+              Welcome to {workspaceName || 'Contract CRM'}. Pick a suggested workflow below to jump
+              right in, or go straight to your {TAB_LABELS[defaultTab].toLowerCase()}.
             </p>
           </div>
 

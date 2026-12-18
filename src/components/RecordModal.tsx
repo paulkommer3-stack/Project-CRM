@@ -117,7 +117,7 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   const [client, setClient] = useState('');
   const [value, setValue] = useState<number>(950000);
   const [targetDate, setTargetDate] = useState(getTodayISODate());
-  const [supplier, setSupplier] = useState(settings.suppliers[0] || '');
+  const [supplier, setSupplier] = useState(settings.suppliers[0] || 'General');
   const [rep, setRep] = useState(currentUser.name);
   const [location, setLocation] = useState('Cape Town CBD');
   const [pinnedCoords, setPinnedCoords] = useState<{ lat: number; lng: number } | null>(null);
@@ -159,7 +159,7 @@ export const RecordModal: React.FC<RecordModalProps> = ({
     setClient(record ? record.client : '');
     setValue(record ? record.value : 950000);
     setTargetDate(record ? record.targetDate : getTodayISODate());
-    setSupplier(record ? record.supplier : settings.suppliers[0] || '');
+    setSupplier(record ? record.supplier : settings.suppliers[0] || 'General');
     setRep(record ? record.rep : currentUser.name || consultants[0]?.name || '');
     setLocation(record ? record.location : 'Cape Town CBD');
     setPinnedCoords(
@@ -883,11 +883,15 @@ export const RecordModal: React.FC<RecordModalProps> = ({
                 onChange={(e) => setSupplier(e.target.value)}
                 className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 disabled:opacity-60"
               >
-                {settings.suppliers.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
+                {settings.suppliers.length > 0 ? (
+                  settings.suppliers.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))
+                ) : (
+                  <option value={supplier || 'General'}>{supplier || 'General'}</option>
+                )}
               </select>
             </div>
             <div>

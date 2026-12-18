@@ -30,6 +30,7 @@ import {
 interface DashboardViewProps {
   currentUser: CRMUser;
   perms: RolePermissionProfile;
+  workspaceSubtitle?: string;
   visibleActiveRecords: CRMRecord[];
   visibleAllRecords: CRMRecord[];
   visibleTasks: CRMTask[];
@@ -44,6 +45,7 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   currentUser,
   perms,
+  workspaceSubtitle,
   visibleActiveRecords,
   visibleAllRecords,
   visibleTasks,
@@ -163,7 +165,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             Dashboard
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Western Cape commercial pipeline, active WIP contracts &amp; call-off health
+            {workspaceSubtitle || 'Commercial pipeline, active WIP contracts & call-off health'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

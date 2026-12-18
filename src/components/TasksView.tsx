@@ -204,7 +204,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
                 required
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g. Send revised Gyproc acoustic quote to WBHO..."
+                placeholder="e.g. Send revised specification quote to client..."
                 className="w-full px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
             </div>

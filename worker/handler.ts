@@ -56,6 +56,9 @@ export interface WorkerEnv {
 
 interface SettingsRow {
   id: string;
+  workspace_name?: string;
+  workspace_subtitle?: string;
+  setup_completed?: number;
   suppliers_json: string;
   custom_logo: string;
   map_provider: string;
@@ -338,6 +341,9 @@ async function ensureSchema(db: D1Database): Promise<void> {
     )`),
     db.prepare(`CREATE TABLE IF NOT EXISTS crm_settings (
       id TEXT PRIMARY KEY,
+      workspace_name TEXT NOT NULL DEFAULT 'Contract CRM',
+      workspace_subtitle TEXT NOT NULL DEFAULT 'Commercial Specification & Contract Pipeline',
+      setup_completed INTEGER NOT NULL DEFAULT 0,
       suppliers_json TEXT NOT NULL DEFAULT '[]',
       custom_logo TEXT NOT NULL DEFAULT '',
       map_provider TEXT NOT NULL DEFAULT 'osm',
@@ -359,10 +365,11 @@ async function ensureSchema(db: D1Database): Promise<void> {
   ]);
 
   // Ensure new link columns exist on pre-existing D1 databases
-  const [recCols, cntCols, taskCols] = await Promise.all([
+  const [recCols, cntCols, taskCols, setCols] = await Promise.all([
     db.prepare(`PRAGMA table_info(crm_records)`).all<{ name: string }>(),
     db.prepare(`PRAGMA table_info(crm_contacts)`).all<{ name: string }>(),
     db.prepare(`PRAGMA table_info(crm_tasks)`).all<{ name: string }>(),
+    db.prepare(`PRAGMA table_info(crm_settings)`).all<{ name: string }>(),
   ]);
   if (!recCols.results.some((c) => c.name === 'contact_ids_json')) {
     await db
@@ -382,6 +389,21 @@ async function ensureSchema(db: D1Database): Promise<void> {
   if (!taskCols.results.some((c) => c.name === 'assignees_json')) {
     await db
       .prepare(`ALTER TABLE crm_tasks ADD COLUMN assignees_json TEXT NOT NULL DEFAULT '[]'`)
+      .run();
+  }
+  if (!setCols.results.some((c) => c.name === 'workspace_name')) {
+    await db
+      .prepare(`ALTER TABLE crm_settings ADD COLUMN workspace_name TEXT NOT NULL DEFAULT 'Contract CRM'`)
+      .run();
+  }
+  if (!setCols.results.some((c) => c.name === 'workspace_subtitle')) {
+    await db
+      .prepare(`ALTER TABLE crm_settings ADD COLUMN workspace_subtitle TEXT NOT NULL DEFAULT 'Commercial Specification & Contract Pipeline'`)
+      .run();
+  }
+  if (!setCols.results.some((c) => c.name === 'setup_completed')) {
+    await db
+      .prepare(`ALTER TABLE crm_settings ADD COLUMN setup_completed INTEGER NOT NULL DEFAULT 0`)
       .run();
   }
 }
@@ -471,11 +493,14 @@ async function ensureSeeded(db: D1Database): Promise<void> {
     db
       .prepare(
         `INSERT OR IGNORE INTO crm_settings (
-          id, suppliers_json, custom_logo, map_provider, map_api_key,
+          id, workspace_name, workspace_subtitle, setup_completed, suppliers_json, custom_logo, map_provider, map_api_key,
           map_style, map_custom_url, role_policies_json, admin_passcode_hash
-        ) VALUES ('global', ?, ?, ?, ?, ?, ?, ?, '')`
+        ) VALUES ('global', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`
       )
       .bind(
+        def.settings.workspaceName || 'Contract CRM',
+        def.settings.workspaceSubtitle || 'Commercial Specification & Contract Pipeline',
+        def.settings.setupCompleted ? 1 : 0,
         JSON.stringify(def.settings.suppliers),
         def.settings.customLogo || '',
         def.settings.mapProvider || 'osm',
@@ -516,7 +541,11 @@ async function loadUsersAndSettings(db: D1Database): Promise<{
     : 'osm';
 
   const settings: CRMSettings = {
-    suppliers: Array.isArray(suppliers) && suppliers.length > 0 ? suppliers : [...DEFAULT_SUPPLIERS],
+    workspaceName: settingsRow?.workspace_name || 'Contract CRM',
+    workspaceSubtitle:
+      settingsRow?.workspace_subtitle || 'Commercial Specification & Contract Pipeline',
+    setupCompleted: Boolean(settingsRow?.setup_completed),
+    suppliers: Array.isArray(suppliers) ? suppliers : [...DEFAULT_SUPPLIERS],
     users: users.length > 0 ? users : [...DEFAULT_USERS],
     adminPasscode: '',
     customLogo: settingsRow?.custom_logo || '',
@@ -646,6 +675,10 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       return jsonResponse({
         mode: 'd1',
         users,
+        workspaceName: settings.workspaceName || 'Contract CRM',
+        workspaceSubtitle:
+          settings.workspaceSubtitle || 'Commercial Specification & Contract Pipeline',
+        setupCompleted: Boolean(settings.setupCompleted),
         customLogo: settings.customLogo,
         requirePasscodeForAdmin: Boolean(settings.rolePolicies.requirePasscodeForAdmin),
         hasAdminPasscode: usesEnvPasscode || Boolean(adminPasscodeHash),
@@ -930,6 +963,9 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
           db
             .prepare(
               `UPDATE crm_settings SET
+                workspace_name = ?,
+                workspace_subtitle = ?,
+                setup_completed = ?,
                 suppliers_json = ?,
                 custom_logo = ?,
                 map_provider = ?,
@@ -941,7 +977,12 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
               WHERE id = 'global'`
             )
             .bind(
-              JSON.stringify(cleanSuppliers.length > 0 ? cleanSuppliers : DEFAULT_SUPPLIERS),
+              String(incomingSettings.workspaceName || 'Contract CRM').slice(0, 120),
+              String(
+                incomingSettings.workspaceSubtitle || 'Commercial Specification & Contract Pipeline'
+              ).slice(0, 200),
+              incomingSettings.setupCompleted ? 1 : 0,
+              JSON.stringify(cleanSuppliers),
               String(incomingSettings.customLogo || '').slice(0, 1_500_000),
               mapProvider,
               String(incomingSettings.mapApiKey || '').slice(0, 500),

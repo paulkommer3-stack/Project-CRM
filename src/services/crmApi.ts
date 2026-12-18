@@ -10,6 +10,9 @@ import type {
 export interface D1BootstrapResponse {
   mode: 'd1';
   users: CRMUser[];
+  workspaceName?: string;
+  workspaceSubtitle?: string;
+  setupCompleted?: boolean;
   customLogo: string;
   requirePasscodeForAdmin: boolean;
   hasAdminPasscode: boolean;

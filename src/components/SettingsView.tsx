@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Lock, RotateCcw, ShieldCheck } from 'lucide-react';
+import { Lock, Rocket, RotateCcw, ShieldCheck, Upload, X } from 'lucide-react';
 import type {
   AssistantLevel,
   CRMSettings,
@@ -15,6 +15,7 @@ import {
   DEFAULT_ROLE_PERMISSIONS,
   getActiveTileConfig,
   getRolePermissions,
+  type BackupSummary,
 } from '../data/crmData';
 
 interface SettingsViewProps {
@@ -43,6 +44,12 @@ interface SettingsViewProps {
   onAddSupplier: (name: string) => void;
   onRemoveSupplier: (name: string) => void;
   onExportJSON: () => void;
+  onImportBackup: (
+    rawJson: string,
+    adminPasscode: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onPreviewBackup?: (rawJson: string) => { ok: true; summary: BackupSummary } | { ok: false; error: string };
+  onOpenSetupWizard?: () => void;
   onSwitchTab: (tab: TabId) => void;
 }
 
@@ -268,8 +275,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onAddSupplier,
   onRemoveSupplier,
   onExportJSON,
+  onImportBackup,
+  onPreviewBackup,
+  onOpenSetupWizard,
 }) => {
   const canManage = perms.manageSettingsAndUsers;
+  const canImportBackup = canManage && currentUser.role === 'Admin';
   const [newUserName, setNewUserName] = useState('');
   const [newUserPos, setNewUserPos] = useState('');
   const [newUserRole, setNewUserRole] = useState<UserRole>('Sales Rep');
@@ -282,6 +293,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [newSupplier, setNewSupplier] = useState('');
   const [nextPasscode, setNextPasscode] = useState('');
+
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importFileName, setImportFileName] = useState('');
+  const [importRawJson, setImportRawJson] = useState('');
+  const [importSummary, setImportSummary] = useState<BackupSummary | null>(null);
+  const [importPasscode, setImportPasscode] = useState('');
+  const [importError, setImportError] = useState('');
+  const [importingBackup, setImportingBackup] = useState(false);
 
   const tileCfg = getActiveTileConfig(settings);
 
@@ -315,6 +334,117 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!canManage || !newSupplier.trim()) return;
     onAddSupplier(newSupplier.trim());
     setNewSupplier('');
+  };
+
+  const openImportModal = () => {
+    if (!canImportBackup) return;
+    setImportFileName('');
+    setImportRawJson('');
+    setImportSummary(null);
+    setImportPasscode('');
+    setImportError('');
+    setImportingBackup(false);
+    setImportModalOpen(true);
+  };
+
+  const closeImportModal = () => {
+    if (importingBackup) return;
+    setImportModalOpen(false);
+    setImportPasscode('');
+    setImportError('');
+  };
+
+  const handleBackupFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!canImportBackup) return;
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setImportFileName(file.name);
+    setImportRawJson('');
+    setImportSummary(null);
+    setImportError('');
+
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const content = typeof ev.target?.result === 'string' ? ev.target.result : '';
+      if (onPreviewBackup) {
+        const preview = onPreviewBackup(content);
+        if (!preview.ok) {
+          setImportError(preview.error);
+          return;
+        }
+        setImportRawJson(content);
+        setImportSummary(preview.summary);
+        return;
+      }
+      try {
+        const parsed = JSON.parse(content) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          setImportError('Selected file is not a valid Contract CRM backup.');
+          return;
+        }
+        const hasSection =
+          Array.isArray(parsed.projects) ||
+          Array.isArray(parsed.contacts) ||
+          Array.isArray(parsed.tasks) ||
+          (parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings));
+        if (!hasSection) {
+          setImportError('Backup file does not contain CRM records, contacts, tasks, or settings.');
+          return;
+        }
+        const settingsObj =
+          parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)
+            ? (parsed.settings as Record<string, unknown>)
+            : null;
+        setImportRawJson(content);
+        setImportSummary({
+          recordsCount: Array.isArray(parsed.projects) ? parsed.projects.length : 0,
+          contactsCount: Array.isArray(parsed.contacts) ? parsed.contacts.length : 0,
+          tasksCount: Array.isArray(parsed.tasks) ? parsed.tasks.length : 0,
+          notificationsCount: Array.isArray(parsed.notifications) ? parsed.notifications.length : 0,
+          suppliersCount:
+            settingsObj && Array.isArray(settingsObj.suppliers) ? settingsObj.suppliers.length : 0,
+          usersCount: settingsObj && Array.isArray(settingsObj.users) ? settingsObj.users.length : 0,
+          demoItemsRemovedCount: 0,
+        });
+      } catch {
+        setImportError('Selected file is not valid JSON.');
+      }
+    };
+    reader.onerror = () => {
+      setImportError('Unable to read the selected backup file.');
+    };
+    reader.readAsText(file);
+  };
+
+  const handleImportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canImportBackup || importingBackup) return;
+    if (!importRawJson) {
+      setImportError('Please select a valid JSON backup file.');
+      return;
+    }
+    if (!importPasscode.trim()) {
+      setImportError('Administrator passcode is required to import a backup.');
+      return;
+    }
+    setImportingBackup(true);
+    setImportError('');
+    try {
+      const res = await onImportBackup(importRawJson, importPasscode);
+      if (!res.ok) {
+        setImportError(res.error || 'Unable to restore backup.');
+        return;
+      }
+      setImportModalOpen(false);
+      setImportPasscode('');
+      setImportRawJson('');
+      setImportSummary(null);
+      setImportFileName('');
+    } finally {
+      setImportingBackup(false);
+    }
   };
 
   const countEnabledForRole = (role: UserRole) => {
@@ -370,12 +500,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             suppliers, and backups
           </p>
         </div>
-        {!canManage && (
-          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs font-bold">
-            <Lock className="w-3.5 h-3.5" />
-            Read-Only Settings View
-          </span>
-        )}
+        <div className="flex items-center gap-2 shrink-0">
+          {canImportBackup && onOpenSetupWizard && (
+            <button
+              type="button"
+              onClick={onOpenSetupWizard}
+              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Rocket className="w-3.5 h-3.5" />
+              <span>Customer Setup Wizard</span>
+            </button>
+          )}
+          {!canManage && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs font-bold">
+              <Lock className="w-3.5 h-3.5" />
+              Read-Only Settings View
+            </span>
+          )}
+        </div>
       </div>
 
       {/* FULL-WIDTH ROLE CUSTOMIZATION MATRIX */}
@@ -950,25 +1092,179 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </p>
           </div>
 
-          {/* Data Export */}
-          {perms.exportJsonBackup && (
+          {/* Data Export & Administrator Backup Restore */}
+          {(perms.exportJsonBackup || canImportBackup) && (
             <div className="p-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
               <h3 className="text-xs font-black uppercase tracking-wider text-slate-500">
                 Data Management
               </h3>
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={onExportJSON}
-                  className="px-3.5 py-2 border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  Export JSON Backup
-                </button>
+                {perms.exportJsonBackup && (
+                  <button
+                    type="button"
+                    onClick={onExportJSON}
+                    className="px-3.5 py-2 border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    Export JSON Backup
+                  </button>
+                )}
+                {canImportBackup && (
+                  <button
+                    type="button"
+                    onClick={openImportModal}
+                    className="px-3.5 py-2 border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 dark:hover:bg-indigo-950/70 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Import Backup</span>
+                  </button>
+                )}
               </div>
+              {canImportBackup && (
+                <p className="text-[11px] text-slate-400">
+                  Restoring a JSON backup requires Administrator passcode verification.
+                </p>
+              )}
             </div>
           )}
         </div>
       </div>
+
+      {/* Import Backup Modal (Admin Passcode Protected) */}
+      {importModalOpen && canImportBackup && (
+        <div
+          id="import-backup-modal"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                  <Upload className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                    Import Workspace Backup
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Administrator passcode required to restore CRM data
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeImportModal}
+                disabled={importingBackup}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                aria-label="Close import backup dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleImportSubmit} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="import-backup-file"
+                  className="block text-[11px] font-black uppercase tracking-wider text-slate-500 mb-1.5"
+                >
+                  Backup File (.json)
+                </label>
+                <input
+                  id="import-backup-file"
+                  type="file"
+                  accept="application/json,.json"
+                  disabled={importingBackup}
+                  onChange={handleBackupFileSelected}
+                  className="w-full text-xs text-slate-700 dark:text-slate-200 file:mr-3 file:py-2 file:px-3 file:border-0 file:text-xs file:font-bold file:bg-indigo-50 file:text-indigo-700 dark:file:bg-indigo-950/60 dark:file:text-indigo-300 hover:file:bg-indigo-100 cursor-pointer"
+                />
+              </div>
+
+              {importSummary && (
+                <div className="p-3 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-1.5">
+                  <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                    {importFileName}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                    <span>
+                      <strong>{importSummary.recordsCount}</strong> Records
+                    </span>
+                    <span>
+                      <strong>{importSummary.contactsCount}</strong> Contacts
+                    </span>
+                    <span>
+                      <strong>{importSummary.tasksCount}</strong> Tasks
+                    </span>
+                    <span>
+                      <strong>{importSummary.suppliersCount}</strong> Suppliers
+                    </span>
+                    <span>
+                      <strong>{importSummary.usersCount}</strong> Team Users
+                    </span>
+                  </div>
+                  {importSummary.demoItemsRemovedCount > 0 && (
+                    <p className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 pt-1">
+                      {importSummary.demoItemsRemovedCount} legacy demo{' '}
+                      {importSummary.demoItemsRemovedCount === 1 ? 'item' : 'items'} will be
+                      automatically excluded on import.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="import-backup-admin-passcode"
+                  className="block text-[11px] font-black uppercase tracking-wider text-slate-500 mb-1.5"
+                >
+                  Administrator Passcode
+                </label>
+                <input
+                  id="import-backup-admin-passcode"
+                  type="password"
+                  value={importPasscode}
+                  disabled={importingBackup}
+                  onChange={(e) => {
+                    setImportPasscode(e.target.value);
+                    setImportError('');
+                  }}
+                  placeholder="Enter Administrator passcode"
+                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-3 py-2">
+                Restoring a backup replaces your current leads, projects, contacts, tasks, and
+                workspace settings.
+              </p>
+
+              {importError && (
+                <p className="text-xs font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 px-3 py-2">
+                  {importError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={closeImportModal}
+                  disabled={importingBackup}
+                  className="px-4 py-2 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={importingBackup || !importRawJson || !importPasscode.trim()}
+                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>{importingBackup ? 'Verifying & Restoring...' : 'Verify & Import Backup'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </section>
   );
 };
