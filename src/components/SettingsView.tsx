@@ -43,7 +43,6 @@ interface SettingsViewProps {
   onAddSupplier: (name: string) => void;
   onRemoveSupplier: (name: string) => void;
   onExportJSON: () => void;
-  onResetDemo: () => void;
   onSwitchTab: (tab: TabId) => void;
 }
 
@@ -269,7 +268,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onAddSupplier,
   onRemoveSupplier,
   onExportJSON,
-  onResetDemo,
 }) => {
   const canManage = perms.manageSettingsAndUsers;
   const [newUserName, setNewUserName] = useState('');
@@ -948,18 +946,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               ))}
             </div>
             <p className="text-[11px] text-slate-400">
-              Demo leads and projects automatically distribute across all active suppliers listed
-              above.
+              Active specification suppliers appear in lead, project, and reporting filters.
             </p>
           </div>
 
-          {/* Backup & Demo Reset */}
-          <div className="p-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-            <h3 className="text-xs font-black uppercase tracking-wider text-slate-500">
-              Data Management
-            </h3>
-            <div className="flex flex-wrap gap-2">
-              {perms.exportJsonBackup && (
+          {/* Data Export */}
+          {perms.exportJsonBackup && (
+            <div className="p-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+              <h3 className="text-xs font-black uppercase tracking-wider text-slate-500">
+                Data Management
+              </h3>
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={onExportJSON}
@@ -967,18 +964,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   Export JSON Backup
                 </button>
-              )}
-              {canManage && (
-                <button
-                  type="button"
-                  onClick={onResetDemo}
-                  className="px-3.5 py-2 border border-rose-200 text-rose-600 text-xs font-bold hover:bg-rose-50 cursor-pointer"
-                >
-                  Reset 100 Demo Records
-                </button>
-              )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </section>

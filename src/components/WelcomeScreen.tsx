@@ -254,11 +254,43 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     onClick: () => void;
   }>;
 
-  const assistantPrompts = [
-    'Priority closing negotiations',
-    'Overdue WIP call-offs',
-    'Active pipeline summary',
-  ];
+  const assistantPrompts: Array<{ label: string; prompt: string }> = [];
+  if (overdueCount > 0) {
+    assistantPrompts.push({
+      label: `Overdue WIP call-offs (${overdueCount})`,
+      prompt: 'Overdue WIP call-offs',
+    });
+  }
+  if (leadCount > 0) {
+    assistantPrompts.push({
+      label: 'Priority closing negotiations',
+      prompt: 'Priority closing negotiations',
+    });
+  }
+  if (perms.viewTasks && openTasksCount > 0) {
+    assistantPrompts.push({
+      label: `Open & overdue tasks (${openTasksCount})`,
+      prompt: 'Show open and overdue tasks',
+    });
+  }
+  if (perms.viewReports) {
+    assistantPrompts.push({
+      label: 'This month supply report',
+      prompt: 'This month supply report',
+    });
+  }
+  if (perms.canSeeFinancials && leadCount > 0 && assistantPrompts.length < 4) {
+    assistantPrompts.push({
+      label: 'Weighted leads forecast',
+      prompt: 'Weighted leads forecast',
+    });
+  }
+  if (assistantPrompts.length < 3) {
+    assistantPrompts.push({
+      label: 'Active pipeline summary',
+      prompt: 'Give me a full database summary',
+    });
+  }
 
   return (
     <div
@@ -446,14 +478,14 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {assistantPrompts.map((prompt) => (
+              {assistantPrompts.slice(0, 4).map((item) => (
                 <button
-                  key={prompt}
+                  key={item.label}
                   type="button"
-                  onClick={() => launchAssistantAndDismiss(prompt)}
+                  onClick={() => launchAssistantAndDismiss(item.prompt)}
                   className="px-3.5 py-2 border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-400 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {prompt}
+                  {item.label}
                 </button>
               ))}
             </div>

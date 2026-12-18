@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS crm_records (
   call_offs_json TEXT NOT NULL DEFAULT '[]',
   archived INTEGER NOT NULL DEFAULT 0,
   notes TEXT NOT NULL DEFAULT '',
+  contact_ids_json TEXT NOT NULL DEFAULT '[]',
+  team_members_json TEXT NOT NULL DEFAULT '[]',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -41,6 +43,7 @@ CREATE TABLE IF NOT EXISTS crm_contacts (
   role TEXT NOT NULL DEFAULT '',
   email TEXT NOT NULL DEFAULT '',
   phone TEXT NOT NULL DEFAULT '',
+  sales_reps_json TEXT NOT NULL DEFAULT '[]',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -49,6 +52,7 @@ CREATE TABLE IF NOT EXISTS crm_tasks (
   text TEXT NOT NULL,
   due_date TEXT NOT NULL DEFAULT '',
   assignee TEXT NOT NULL DEFAULT '',
+  assignees_json TEXT NOT NULL DEFAULT '[]',
   priority TEXT NOT NULL DEFAULT 'Normal',
   source TEXT NOT NULL DEFAULT 'Manual',
   done INTEGER NOT NULL DEFAULT 0,

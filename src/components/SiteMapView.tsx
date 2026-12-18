@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
-import { Key, MapPinPlus } from 'lucide-react';
+import { MapPinPlus } from 'lucide-react';
 import type {
   CRMRecord,
   CRMSettings,
@@ -10,6 +10,8 @@ import type {
   TabId,
 } from '../types/crm';
 import {
+  canUserEditRecord,
+  canUserViewRecord,
   escapeHTML,
   formatStageDisplay,
   formatZAR,
@@ -28,7 +30,7 @@ interface SiteMapViewProps {
   visibleActiveRecords: CRMRecord[];
   onUpdateCoordinates: (id: string, lat: number, lng: number, ref: string) => void;
   onOpenRecord: (id: string | null, type: RecordType) => void;
-  onSwitchTab: (tab: TabId) => void;
+  onSwitchTab?: (tab: TabId) => void;
 }
 
 export const SiteMapView: React.FC<SiteMapViewProps> = ({
@@ -39,7 +41,6 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
   visibleActiveRecords,
   onUpdateCoordinates,
   onOpenRecord,
-  onSwitchTab,
 }) => {
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
@@ -53,16 +54,12 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
   const [supplierFilter, setSupplierFilter] = useState('ALL');
   const [fyFilter, setFyFilter] = useState('ALL');
 
-  const canConfigureMap =
-    currentUser.role === 'Admin' && perms.viewSettings && perms.manageSettingsAndUsers;
   const lockRepToSelf = perms.recordViewScope === 'own';
   const effectiveRepFilter = lockRepToSelf ? currentUser.name : repFilter;
 
   const canEditRec = (rec: CRMRecord) => {
     if (!perms.editMapPins) return false;
-    if (perms.editScope === 'all') return true;
-    if (perms.editScope === 'own') return rec.rep === currentUser.name;
-    return false;
+    return canUserEditRecord(rec, currentUser.name, perms.editScope);
   };
 
   const filteredRecords = useMemo(() => {
@@ -72,7 +69,9 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
       const st = formatStageDisplay(r.stage);
       if (typeFilter !== 'ALL' && r.type !== typeFilter) return false;
       if (stageFilter !== 'ALL' && st !== stageFilter) return false;
-      if (effectiveRepFilter !== 'ALL' && r.rep !== effectiveRepFilter) return false;
+      if (effectiveRepFilter !== 'ALL' && !canUserViewRecord(r, effectiveRepFilter, 'own')) {
+        return false;
+      }
       if (supplierFilter !== 'ALL' && r.supplier !== supplierFilter) return false;
       if (fyFilter !== 'ALL' && getRecordFinancialYear(r) !== fyFilter) return false;
       if (
@@ -130,15 +129,27 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
     tileLayerRef.current = layer;
   }, [tileCfg]);
 
-  // Invalidate size when tab becomes active
+  // Invalidate size when tab becomes active or container resizes
   useEffect(() => {
     if (active && mapInstanceRef.current) {
       const id = setTimeout(() => {
-        mapInstanceRef.current?.invalidateSize();
+        mapInstanceRef.current?.invalidateSize({ animate: false });
       }, 80);
       return () => clearTimeout(id);
     }
   }, [active]);
+
+  useEffect(() => {
+    const el = mapContainerRef.current;
+    const map = mapInstanceRef.current;
+    if (!el || !map || typeof ResizeObserver === 'undefined') return;
+
+    const ro = new ResizeObserver(() => {
+      map.invalidateSize({ animate: false });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Render markers when filteredRecords change
   useEffect(() => {
@@ -218,65 +229,54 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
   };
 
   return (
-    <section className="space-y-4">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+    <section className="flex-1 h-full min-h-0 flex flex-col gap-2.5 sm:gap-3.5">
+      <div className="shrink-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-4">
         <div>
-          <h1 className="text-xl sm:text-2xl font-black tracking-tight text-slate-900 dark:text-white">
+          <h1 className="text-lg sm:text-2xl font-black tracking-tight text-slate-900 dark:text-white leading-tight">
             Western Cape Site Map
           </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <p className="text-[11px] sm:text-xs text-slate-500 mt-0.5">
             Filter active leads, WIP sites &amp; Recently Supplied projects across the Western Cape
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold">
+        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 text-[11px] font-bold">
           <span className="flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-full bg-indigo-600 inline-block" /> Lead
+            <span className="w-2.5 h-2.5 sm:w-3 sm:h-3 rounded-full bg-indigo-600 inline-block" /> Lead
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-full bg-emerald-600 inline-block" /> WIP
+            <span className="w-2.5 h-2.5 sm:w-3 sm:h-3 rounded-full bg-emerald-600 inline-block" /> WIP
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-full bg-amber-600 inline-block" /> Recently Supplied
+            <span className="w-2.5 h-2.5 sm:w-3 sm:h-3 rounded-full bg-amber-600 inline-block" /> Recently Supplied
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-full bg-rose-600 inline-block" /> Overdue
+            <span className="w-2.5 h-2.5 sm:w-3 sm:h-3 rounded-full bg-rose-600 inline-block" /> Overdue
           </span>
           {perms.createRecords && (
             <button
               type="button"
               onClick={() => onOpenRecord(null, 'lead')}
-              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              className="px-2.5 sm:px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               <MapPinPlus className="w-3.5 h-3.5" />
               <span>New Site Pin</span>
             </button>
           )}
-          {canConfigureMap && (
-            <button
-              type="button"
-              onClick={() => onSwitchTab('settings')}
-              className="hidden lg:flex px-3 py-1.5 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-bold items-center gap-1 whitespace-nowrap cursor-pointer"
-              title="Configure Map API Key"
-            >
-              <Key className="w-3.5 h-3.5 text-indigo-600" />
-              <span>Map: {tileCfg.label}</span>
-            </button>
-          )}
         </div>
       </div>
 
-      <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2.5">
+      <div className="shrink-0 p-2.5 sm:p-3.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
         <input
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Search suburb, client, ref #..."
-          className="flex-1 min-w-[170px] px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+          className="col-span-2 sm:flex-1 sm:min-w-[170px] px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100"
         />
         <select
           value={typeFilter}
           onChange={(e) => setTypeFilter(e.target.value)}
-          className="px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+          className="px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
         >
           <option value="ALL">All Types</option>
           <option value="lead">Leads Only</option>
@@ -285,7 +285,7 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
         <select
           value={stageFilter}
           onChange={(e) => setStageFilter(e.target.value)}
-          className="px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+          className="px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
         >
           <option value="ALL">All Stages</option>
           <option value="Spec">Spec</option>
@@ -298,7 +298,7 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
           value={effectiveRepFilter}
           disabled={lockRepToSelf}
           onChange={(e) => setRepFilter(e.target.value)}
-          className="px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 disabled:opacity-60"
+          className="px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 disabled:opacity-60"
         >
           {lockRepToSelf ? (
             <option value={currentUser.name}>{currentUser.name} (Own Pins)</option>
@@ -316,7 +316,7 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
         <select
           value={supplierFilter}
           onChange={(e) => setSupplierFilter(e.target.value)}
-          className="px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+          className="px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
         >
           <option value="ALL">All Suppliers</option>
           {settings.suppliers.map((s) => (
@@ -328,7 +328,7 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
         <select
           value={fyFilter}
           onChange={(e) => setFyFilter(e.target.value)}
-          className="px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+          className="px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
         >
           <option value="ALL">All FY</option>
           {getKnownFinancialYears(visibleActiveRecords).map((fy) => (
@@ -337,20 +337,22 @@ export const SiteMapView: React.FC<SiteMapViewProps> = ({
             </option>
           ))}
         </select>
-        <button
-          type="button"
-          onClick={resetFilters}
-          className="px-3 py-2 border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-        >
-          Reset
-        </button>
-        <span className="text-xs font-black text-indigo-600 dark:text-indigo-400 ml-auto font-mono tabular-nums">
-          {filteredRecords.length} pin{filteredRecords.length === 1 ? '' : 's'} shown
-        </span>
+        <div className="flex items-center justify-between sm:justify-end gap-2 sm:ml-auto">
+          <button
+            type="button"
+            onClick={resetFilters}
+            className="px-2.5 sm:px-3 py-1.5 sm:py-2 border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            Reset
+          </button>
+          <span className="text-[11px] sm:text-xs font-black text-indigo-600 dark:text-indigo-400 font-mono tabular-nums whitespace-nowrap">
+            {filteredRecords.length} pin{filteredRecords.length === 1 ? '' : 's'} shown
+          </span>
+        </div>
       </div>
 
-      <div className="overflow-hidden border border-slate-200 dark:border-slate-800 shadow-sm bg-white dark:bg-slate-900">
-        <div ref={mapContainerRef} id="crm-map" className="w-full h-[540px]" />
+      <div className="flex-1 min-h-[200px] flex flex-col overflow-hidden border border-slate-200 dark:border-slate-800 shadow-sm bg-white dark:bg-slate-900">
+        <div ref={mapContainerRef} id="crm-map" className="w-full flex-1 h-full min-h-[200px]" />
       </div>
     </section>
   );

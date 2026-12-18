@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpDown, Plus } from 'lucide-react';
 import type {
   CRMRecord,
   CRMUser,
@@ -8,16 +8,19 @@ import type {
   ViewMode,
 } from '../types/crm';
 import {
+  canUserViewRecord,
   formatStageDisplay,
   formatZAR,
   getKnownFinancialYears,
   getProjectCallOffMetrics,
+  getProjectTeamMemberAccess,
   getRecordFinancialYear,
   getStageLabel,
   isProjectOverdue,
 } from '../data/crmData';
 
 type ProjectBoardGroup = 'status' | 'monthly' | 'consultants' | 'suppliers';
+type PipelineSortKey = 'ref' | 'name' | 'stage' | 'supplier' | 'rep' | 'targetDate' | 'value';
 
 interface PipelineViewProps {
   mode: RecordType;
@@ -49,7 +52,7 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   onOpenRecord,
 }) => {
   const [viewMode, setViewMode] = useState<ViewMode>('table');
-  const [projectBoardGroup, setProjectBoardGroup] = useState<ProjectBoardGroup>('status');
+  const [projectBoardGroup, setProjectBoardGroup] = useState<ProjectBoardGroup>('monthly');
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)').matches : false
   );
@@ -57,6 +60,14 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   const [stageFilter, setStageFilter] = useState('ALL');
   const [repFilter, setRepFilter] = useState('ALL');
   const [fyFilter, setFyFilter] = useState('ALL');
+  const [sortConfig, setSortConfig] = useState<{
+    key: PipelineSortKey;
+    dir: 'asc' | 'desc';
+  } | null>(null);
+
+  useEffect(() => {
+    setSortConfig(null);
+  }, [mode]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -75,32 +86,93 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
   const isLead = mode === 'lead';
   const isAdmin = currentUser.role === 'Admin';
   const effectiveBoardGroup: ProjectBoardGroup =
-    !isAdmin && projectBoardGroup === 'consultants' ? 'status' : projectBoardGroup;
+    !isAdmin && projectBoardGroup === 'consultants' ? 'monthly' : projectBoardGroup;
   const canCreate = perms.createRecords;
   const lockRepToSelf = perms.recordViewScope === 'own';
   const effectiveRepFilter = lockRepToSelf ? currentUser.name : repFilter;
+  const canSeeFinancials = perms.canSeeFinancials;
+
+  const toggleSort = (key: PipelineSortKey) => {
+    if (key === 'value' && !canSeeFinancials) return;
+    setSortConfig((prev) => {
+      if (!prev || prev.key !== key) return { key, dir: 'asc' };
+      if (prev.dir === 'asc') return { key, dir: 'desc' };
+      return null;
+    });
+  };
+
+  const renderSortIcon = (key: PipelineSortKey) => {
+    if (sortConfig?.key === key) {
+      return sortConfig.dir === 'asc' ? (
+        <ArrowUp className="w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0" />
+      ) : (
+        <ArrowDown className="w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0" />
+      );
+    }
+    return <ArrowUpDown className="w-3 h-3 opacity-40 shrink-0" />;
+  };
 
   const filteredRecords = useMemo(() => {
     const q = search.toLowerCase().trim();
-    return visibleActiveRecords.filter((r) => {
+
+    const list = visibleActiveRecords.filter((r) => {
       if (r.type !== mode) return false;
       const st = formatStageDisplay(r.stage);
       if (isLead && st === 'Lost') return false;
       if (!isLead && st === 'Completed') return false;
       if (stageFilter !== 'ALL' && st !== stageFilter) return false;
-      if (effectiveRepFilter !== 'ALL' && r.rep !== effectiveRepFilter) return false;
+      if (effectiveRepFilter !== 'ALL' && !canUserViewRecord(r, effectiveRepFilter, 'own')) {
+        return false;
+      }
       if (fyFilter !== 'ALL' && getRecordFinancialYear(r) !== fyFilter) return false;
+      const teamText = Array.isArray(r.teamMembers)
+        ? r.teamMembers.map((tm) => tm.name).join(' ')
+        : '';
       if (
         q &&
-        !`${r.ref} ${r.name} ${r.client} ${r.supplier} ${r.rep} ${r.location}`
+        !`${r.ref} ${r.name} ${r.client} ${r.supplier} ${r.rep} ${r.location} ${teamText}`
           .toLowerCase()
           .includes(q)
       ) {
         return false;
       }
+
       return true;
     });
-  }, [visibleActiveRecords, mode, isLead, stageFilter, effectiveRepFilter, fyFilter, search]);
+
+    if (!sortConfig) return list;
+
+    const factor = sortConfig.dir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      switch (sortConfig.key) {
+        case 'ref':
+          return String(a.ref || '').localeCompare(String(b.ref || '')) * factor;
+        case 'name':
+          return String(a.name || '').localeCompare(String(b.name || '')) * factor;
+        case 'stage':
+          return getStageLabel(a.stage).localeCompare(getStageLabel(b.stage)) * factor;
+        case 'supplier':
+          return String(a.supplier || '').localeCompare(String(b.supplier || '')) * factor;
+        case 'rep':
+          return String(a.rep || '').localeCompare(String(b.rep || '')) * factor;
+        case 'targetDate':
+          return String(a.targetDate || '').localeCompare(String(b.targetDate || '')) * factor;
+        case 'value':
+          return ((Number(a.value) || 0) - (Number(b.value) || 0)) * factor;
+        default:
+          return 0;
+      }
+    });
+  }, [
+    visibleActiveRecords,
+    mode,
+    isLead,
+    stageFilter,
+    effectiveRepFilter,
+    fyFilter,
+    search,
+    sortConfig,
+  ]);
 
   const boardColumns = useMemo<Array<{ key: string; label: string; items: CRMRecord[] }>>(() => {
     if (isLead) {
@@ -304,15 +376,15 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
         </select>
         {!isLead && effectiveViewMode === 'board' && (
           <select
-            aria-label="Board View Grouping"
+            aria-label="View Grouping"
             value={effectiveBoardGroup}
             onChange={(e) => setProjectBoardGroup(e.target.value as ProjectBoardGroup)}
             className="w-full lg:w-auto px-3 py-2 text-xs font-bold border border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200"
           >
-            <option value="status">Board: Status</option>
-            <option value="monthly">Board: Monthly</option>
-            {isAdmin && <option value="consultants">Board: Consultants</option>}
-            <option value="suppliers">Board: Suppliers</option>
+            <option value="monthly">View: Monthly</option>
+            <option value="status">View: Status</option>
+            {isAdmin && <option value="consultants">View: Consultants</option>}
+            <option value="suppliers">View: Suppliers</option>
           </select>
         )}
       </div>
@@ -324,14 +396,79 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-[11px] font-black uppercase tracking-wider text-slate-500">
-                  <th className="p-3.5">Ref #</th>
-                  <th className="p-3.5">{isLead ? 'Projects' : 'Project & Client'}</th>
-                  <th className="p-3.5">Stage</th>
-                  <th className="p-3.5">Supplier</th>
-                  <th className="p-3.5">Consultant</th>
-                  <th className="p-3.5">{isLead ? 'Target Date' : 'Supply Date'}</th>
+                  <th className="p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('ref')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Ref #</span>
+                      {renderSortIcon('ref')}
+                    </button>
+                  </th>
+                  <th className="p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('name')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap"
+                    >
+                      <span>{isLead ? 'Projects' : 'Project & Client'}</span>
+                      {renderSortIcon('name')}
+                    </button>
+                  </th>
+                  <th className="p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('stage')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Stage</span>
+                      {renderSortIcon('stage')}
+                    </button>
+                  </th>
+                  <th className="p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('supplier')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Supplier</span>
+                      {renderSortIcon('supplier')}
+                    </button>
+                  </th>
+                  <th className="p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('rep')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Consultant</span>
+                      {renderSortIcon('rep')}
+                    </button>
+                  </th>
+                  <th className="p-3.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('targetDate')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap"
+                    >
+                      <span>{isLead ? 'Target Date' : 'Supply Date'}</span>
+                      {renderSortIcon('targetDate')}
+                    </button>
+                  </th>
                   <th className="p-3.5 text-right">
-                    {isLead ? 'Value (ZAR)' : 'Value & Balance (ZAR)'}
+                    {canSeeFinancials ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('value')}
+                        className="inline-flex items-center justify-end gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer whitespace-nowrap ml-auto"
+                      >
+                        <span>{isLead ? 'Value (ZAR)' : 'Value & Balance (ZAR)'}</span>
+                        {renderSortIcon('value')}
+                      </button>
+                    ) : (
+                      <span>{isLead ? 'Value (ZAR)' : 'Value & Balance (ZAR)'}</span>
+                    )}
                   </th>
                   <th className="p-3.5 text-right">Action</th>
                 </tr>
@@ -378,7 +515,37 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                           )}
                         </td>
                         <td className="p-3.5">{r.supplier}</td>
-                        <td className="p-3.5 font-medium">{r.rep}</td>
+                        <td className="p-3.5 font-medium">
+                          <div>{r.rep}</div>
+                          {!isLead && Array.isArray(r.teamMembers) && r.teamMembers.length > 0 && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                              <span
+                                title={r.teamMembers
+                                  .map((tm) => `${tm.name} (${tm.access === 'edit' ? 'Write' : 'View'})`)
+                                  .join(', ')}
+                                className="px-1.5 py-0.5 text-[9px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+                              >
+                                +{r.teamMembers.length} team
+                              </span>
+                              {r.rep !== currentUser.name &&
+                                (() => {
+                                  const access = getProjectTeamMemberAccess(r, currentUser.name);
+                                  if (!access) return null;
+                                  return (
+                                    <span
+                                      className={`px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                                        access === 'edit'
+                                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                          : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                                      }`}
+                                    >
+                                      {access === 'edit' ? 'Write' : 'View'}
+                                    </span>
+                                  );
+                                })()}
+                            </div>
+                          )}
+                        </td>
                         <td
                           className={`p-3.5 font-mono whitespace-nowrap ${
                             overdue ? 'text-rose-600 font-bold' : ''
@@ -438,18 +605,29 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                   <span className="text-xs font-black uppercase tracking-wider truncate">
                     {col.label} ({colItems.length})
                   </span>
-                  <span
-                    className={`text-xs font-mono font-bold sensitive-value tabular-nums shrink-0 ${
-                      isLead ? 'text-indigo-600' : 'text-emerald-600'
-                    }`}
-                  >
-                    {formatZAR(colSum)}
-                  </span>
+                  {!isMobile && (
+                    <span
+                      className={`text-xs font-mono font-bold sensitive-value tabular-nums shrink-0 ${
+                        isLead ? 'text-indigo-600' : 'text-emerald-600'
+                      }`}
+                    >
+                      {formatZAR(colSum)}
+                    </span>
+                  )}
                 </div>
                 <div className="space-y-2.5 max-h-[520px] overflow-y-auto">
                   {colItems.length > 0 ? (
                     colItems.map((r) => {
                       const co = getProjectCallOffMetrics(r);
+                      const totalCallOffs = co.enabled ? co.list.length : 0;
+                      const securedCallOffs = co.enabled
+                        ? co.list.filter((c) => Boolean(String(c.delNoteNr || '').trim())).length
+                        : 0;
+                      const orderedCallOffs = co.enabled
+                        ? [...co.list].sort((a, b) =>
+                            String(a.date || '').localeCompare(String(b.date || ''))
+                          )
+                        : [];
                       const st = formatStageDisplay(r.stage);
                       const overdue = !isLead && isProjectOverdue(r);
                       return (
@@ -489,23 +667,107 @@ export const PipelineView: React.FC<PipelineViewProps> = ({
                             {r.client} · {r.rep}
                             {!isLead ? ` · ${r.supplier}` : ''}
                           </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span
-                              className={`text-xs font-mono font-black sensitive-value tabular-nums ${
-                                isLead
-                                  ? 'text-indigo-600 dark:text-indigo-400'
-                                  : 'text-emerald-600 dark:text-emerald-400'
-                              }`}
-                            >
-                              {formatZAR(r.value)}
-                            </span>
-                            {!isLead && co.enabled && (
-                              <span className="text-[10px] font-mono font-black text-amber-600 dark:text-amber-400 sensitive-value">
-                                {co.securedRevenue > 0 ? `Sec: ${formatZAR(co.securedRevenue)} · ` : ''}
-                                Bal: {formatZAR(co.balance)}
+                          {!isLead && Array.isArray(r.teamMembers) && r.teamMembers.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                              <span className="px-1.5 py-0.5 font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                Team ({r.teamMembers.length}): {r.teamMembers.map((tm) => tm.name).join(', ')}
                               </span>
-                            )}
-                          </div>
+                              {r.rep !== currentUser.name &&
+                                (() => {
+                                  const access = getProjectTeamMemberAccess(r, currentUser.name);
+                                  if (!access) return null;
+                                  return (
+                                    <span
+                                      className={`px-1.5 py-0.5 font-bold uppercase ${
+                                        access === 'edit'
+                                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                          : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200'
+                                      }`}
+                                    >
+                                      {access === 'edit' ? 'Write' : 'View'}
+                                    </span>
+                                  );
+                                })()}
+                            </div>
+                          )}
+                          {isMobile ? (
+                            !isLead ? (
+                              <div className="pt-1.5 border-t border-slate-200/70 dark:border-slate-700/70 space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                    Call-Off Schedule
+                                  </span>
+                                  <span
+                                    className={`text-[11px] font-mono font-black ${
+                                      !co.enabled
+                                        ? 'text-slate-400'
+                                        : securedCallOffs === totalCallOffs && totalCallOffs > 0
+                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                        : securedCallOffs > 0
+                                        ? 'text-indigo-600 dark:text-indigo-400'
+                                        : 'text-amber-600 dark:text-amber-400'
+                                    }`}
+                                  >
+                                    {co.enabled ? `${securedCallOffs}/${totalCallOffs}` : 'Single Supply'}
+                                  </span>
+                                </div>
+                                {co.enabled && orderedCallOffs.length > 0 && (
+                                  <div className="space-y-0.5">
+                                    {orderedCallOffs.map((c) => {
+                                      const isSecured = Boolean(String(c.delNoteNr || '').trim());
+                                      return (
+                                        <div
+                                          key={c.id}
+                                          className="flex items-center justify-between gap-2 text-[10px] font-mono"
+                                        >
+                                          <span className="truncate text-slate-600 dark:text-slate-300">
+                                            {c.ref} · {c.date || '—'}
+                                          </span>
+                                          <span
+                                            className={`shrink-0 font-bold ${
+                                              isSecured
+                                                ? 'text-emerald-600 dark:text-emerald-400'
+                                                : 'text-amber-600 dark:text-amber-400'
+                                            }`}
+                                          >
+                                            {isSecured ? c.delNoteNr : 'Pending'}
+                                          </span>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70 dark:border-slate-700/70 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                                <span>{r.supplier}</span>
+                                <span className="font-bold text-indigo-600 dark:text-indigo-400">
+                                  Prob: {r.probability}%
+                                </span>
+                              </div>
+                            )
+                          ) : (
+                            <div className="flex items-center justify-between gap-2">
+                              <span
+                                className={`text-xs font-mono font-black sensitive-value tabular-nums ${
+                                  isLead
+                                    ? 'text-indigo-600 dark:text-indigo-400'
+                                    : 'text-emerald-600 dark:text-emerald-400'
+                                }`}
+                              >
+                                {formatZAR(r.value)}
+                              </span>
+                              {!isLead && co.enabled && (
+                                <span className="text-[10px] font-mono font-black text-amber-600 dark:text-amber-400 sensitive-value">
+                                  Call-Offs {securedCallOffs}/{totalCallOffs} ·{' '}
+                                  {co.securedRevenue > 0
+                                    ? `Sec: ${formatZAR(co.securedRevenue)} · `
+                                    : ''}
+                                  Bal: {formatZAR(co.balance)}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })

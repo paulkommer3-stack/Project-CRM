@@ -162,15 +162,3 @@ export async function d1SaveState(token: string, payload: D1StatePayload): Promi
     throw new Error(body?.error || 'Unable to save changes to Cloudflare D1.');
   }
 }
-
-export async function d1SeedDemoData(token: string): Promise<D1StatePayload> {
-  const res = await fetch('/api/crm/seed', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  const body = await parseJsonSafe<D1StatePayload & { error?: string }>(res);
-  if (!res.ok || !body) {
-    throw new Error(body?.error || 'Unable to reset demo records in Cloudflare D1.');
-  }
-  return body;
-}

@@ -20,6 +20,7 @@ import type {
   RolePermissionProfile,
 } from '../types/crm';
 import {
+  canUserViewRecord,
   escapeHTML,
   formatStageDisplay,
   formatZAR,
@@ -29,6 +30,7 @@ import {
   getStageLabel,
   getTodayISODate,
   isProjectOverdue,
+  isTaskAssignedTo,
 } from '../data/crmData';
 
 type ReportPresetId =
@@ -254,7 +256,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   // Base scoped records respecting Sales Rep, consultant, supplier, FY filters
   const scopedRecords = useMemo(() => {
     return visibleAllRecords.filter((r) => {
-      if (effectiveRep !== 'ALL' && r.rep !== effectiveRep) return false;
+      if (effectiveRep !== 'ALL' && !canUserViewRecord(r, effectiveRep, 'own')) return false;
       if (supplierFilter !== 'ALL' && r.supplier !== supplierFilter) return false;
       if (fyFilter !== 'ALL' && getRecordFinancialYear(r) !== fyFilter) return false;
       return true;
@@ -295,7 +297,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   // Scoped tasks
   const scopedTasks = useMemo(() => {
     return visibleTasks.filter((t) => {
-      if (effectiveRep !== 'ALL' && t.assignee !== effectiveRep) return false;
+      if (effectiveRep !== 'ALL' && !isTaskAssignedTo(t, effectiveRep)) return false;
       const isOver = !t.done && Boolean(t.dueDate && t.dueDate < today);
       if (activePreset === 'overdue') return isOver;
       if (taskStatusFilter === 'OPEN' && t.done) return false;
@@ -447,7 +449,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           0
         );
         const overdueCount = recs.filter(isProjectOverdue).length;
-        const openTasks = visibleTasks.filter((t) => !t.done && t.assignee === u.name).length;
+        const openTasks = visibleTasks.filter((t) => !t.done && isTaskAssignedTo(t, u.name)).length;
 
         return {
           name: u.name,

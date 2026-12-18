@@ -14,6 +14,8 @@ import {
   MapPin,
   Menu,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Settings,
   ShieldAlert,
   Sliders,
@@ -30,6 +32,7 @@ import type {
   CRMState,
   CRMUser,
   ProjectCallOff,
+  ProjectTeamMember,
   RecordType,
   ReportOrientation,
   RolePermissionProfile,
@@ -38,21 +41,27 @@ import type {
   UserRole,
 } from './types/crm';
 import {
+  canUserEditRecord,
+  canUserViewRecord,
   cloneDefaultRolePermissions,
   createDefaultState,
   DEFAULT_ROLE_POLICIES,
   DEFAULT_SUPPLIERS,
   FINANCIAL_UNBLUR_TIMEOUT_MS,
   formatStageDisplay,
+  getProjectTeamMemberAccess,
   getRolePermissions,
   getStageProbability,
+  getTaskAssignees,
   getTodayISODate,
   INACTIVITY_TIMEOUT_MS,
   isProjectOverdue,
+  isTaskAssignedTo,
   loadCRMState,
   mergeRolePolicies,
+  normalizeProjectTeamMembers,
+  normalizeTaskAssignees,
   saveCRMState,
-  syncDemoRecordsWithSuppliers,
   WC_LOCATIONS,
 } from './data/crmData';
 import { LoginScreen } from './components/LoginScreen';
@@ -74,7 +83,6 @@ import {
   d1Login,
   d1Logout,
   d1SaveState,
-  d1SeedDemoData,
   d1UpdateAdminPasscode,
   d1VerifyAdminPasscode,
   probeD1Bootstrap,
@@ -89,6 +97,13 @@ export default function App() {
   const [state, setState] = useState<CRMState>(() => loadCRMState());
   const [activeTab, setActiveTab] = useState<TabId>('dashboard');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('lattice_crm_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [mobileNotificationsOpen, setMobileNotificationsOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
 
@@ -287,6 +302,18 @@ export default function App() {
     document.body.classList.toggle('privacy-blur', Boolean(state.privacyBlur || forceFinancialBlur));
   }, [state.privacyBlur, userPerms]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('lattice_crm_sidebar_collapsed', sidebarCollapsed ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+    const id = setTimeout(() => {
+      window.dispatchEvent(new Event('resize'));
+    }, 220);
+    return () => clearTimeout(id);
+  }, [sidebarCollapsed]);
+
   // Sync print orientation class and dynamic @page rule
   const applyDynamicPrintPageRule = useCallback((orient: ReportOrientation) => {
     document.body.classList.toggle('print-portrait', orient === 'portrait');
@@ -372,39 +399,62 @@ export default function App() {
     };
   }, [currentUser, unlockInactivityScreen]);
 
-  // Automatically re-blur financial values 5 minutes after they are unblurred
+  // Automatically re-blur financial values after 3 minutes of inactivity
   useEffect(() => {
     if (!currentUser || !userPerms?.canSeeFinancials || state.privacyBlur) {
       return;
     }
-    const timer = setTimeout(() => {
-      setState((prev) => (prev.privacyBlur ? prev : { ...prev, privacyBlur: true }));
-      showToast('Financial values blurred automatically after 5 minutes');
-    }, FINANCIAL_UNBLUR_TIMEOUT_MS);
 
-    return () => clearTimeout(timer);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const startBlurTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        setState((prev) => (prev.privacyBlur ? prev : { ...prev, privacyBlur: true }));
+        showToast('Financial values blurred after 3 minutes of inactivity');
+      }, FINANCIAL_UNBLUR_TIMEOUT_MS);
+    };
+
+    const handleActivity = (evt: Event) => {
+      if (
+        document.body.classList.contains('inactivity-blur') &&
+        evt.type !== 'keydown' &&
+        evt.type !== 'click' &&
+        evt.type !== 'touchstart'
+      ) {
+        return;
+      }
+      startBlurTimer();
+    };
+
+    startBlurTimer();
+    const events = ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart', 'click'];
+    events.forEach((evt) => window.addEventListener(evt, handleActivity, { passive: true }));
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      events.forEach((evt) => window.removeEventListener(evt, handleActivity));
+    };
   }, [state.privacyBlur, currentUser, userPerms?.canSeeFinancials, showToast]);
 
-  // Visible records scoped by role permissions
+  // Visible records scoped by role permissions (including projects shared via Team Members)
   const visibleActiveRecords = useMemo(() => {
     return state.projects.filter((r) => {
       if (r.archived) return false;
-      if (userPerms?.recordViewScope === 'own' && r.rep !== currentUser?.name) return false;
-      return true;
+      return canUserViewRecord(r, currentUser?.name, userPerms?.recordViewScope);
     });
   }, [state.projects, currentUser, userPerms]);
 
   const visibleAllRecords = useMemo(() => {
-    return state.projects.filter((r) => {
-      if (userPerms?.recordViewScope === 'own' && r.rep !== currentUser?.name) return false;
-      return true;
-    });
+    return state.projects.filter((r) =>
+      canUserViewRecord(r, currentUser?.name, userPerms?.recordViewScope)
+    );
   }, [state.projects, currentUser, userPerms]);
 
   const visibleTasks = useMemo(() => {
     if (!currentUser || !userPerms) return state.tasks;
     if (userPerms.taskViewScope === 'all') return state.tasks;
-    return state.tasks.filter((t) => (t.assignee || '') === currentUser.name);
+    return state.tasks.filter((t) => isTaskAssignedTo(t, currentUser.name));
   }, [state.tasks, currentUser, userPerms]);
 
   const overdueSupplyItems = useMemo(
@@ -523,15 +573,20 @@ export default function App() {
     supplier: string;
     rep: string;
     location: string;
+    lat?: number;
+    lng?: number;
     callOffsEnabled: boolean;
     callOffs: ProjectCallOff[];
     notes: string;
+    contactIds?: string[];
+    teamMembers?: ProjectTeamMember[];
   }) => {
     const existing = payload.id ? state.projects.find((r) => r.id === payload.id) : null;
+    const isTeamWrite = existing
+      ? getProjectTeamMemberAccess(existing, currentUser?.name) === 'edit'
+      : false;
     if (existing) {
-      const canEditExisting =
-        userPerms?.editScope === 'all' ||
-        (userPerms?.editScope === 'own' && existing.rep === currentUser?.name);
+      const canEditExisting = canUserEditRecord(existing, currentUser?.name, userPerms?.editScope);
       if (!canEditExisting) {
         showToast('Your role does not allow editing this record.');
         return;
@@ -550,27 +605,46 @@ export default function App() {
     const matchedLoc =
       WC_LOCATIONS.find((l) => payload.location.toLowerCase().includes(l.name.toLowerCase())) ||
       WC_LOCATIONS[0];
+    const hasExplicitCoords =
+      typeof payload.lat === 'number' &&
+      Number.isFinite(payload.lat) &&
+      typeof payload.lng === 'number' &&
+      Number.isFinite(payload.lng);
 
     setState((prev) => {
       if (payload.id) {
         return {
           ...prev,
-          projects: prev.projects.map((r) =>
-            r.id === payload.id
-              ? {
-                  ...r,
-                  ...payload,
-                  rep: userPerms?.reassignConsultant ? payload.rep : r.rep,
-                  callOffsEnabled: userPerms?.editCallOffs
-                    ? payload.callOffsEnabled
-                    : r.callOffsEnabled,
-                  callOffs: userPerms?.editCallOffs ? payload.callOffs : r.callOffs,
-                  archived: autoArchive ? true : r.archived,
-                }
-              : r
-          ),
+          projects: prev.projects.map((r) => {
+            if (r.id !== payload.id) return r;
+            const nextRep = userPerms?.reassignConsultant ? payload.rep : r.rep;
+            const canManageTeam =
+              r.type === 'project' &&
+              (r.rep === currentUser?.name || userPerms?.editScope === 'all');
+            const canEditCallOffsHere = Boolean(userPerms?.editCallOffs) || isTeamWrite;
+            return {
+              ...r,
+              ...payload,
+              value: userPerms?.canSeeFinancials ? payload.value : r.value,
+              lat: hasExplicitCoords ? payload.lat! : r.lat,
+              lng: hasExplicitCoords ? payload.lng! : r.lng,
+              rep: nextRep,
+              callOffsEnabled: canEditCallOffsHere ? payload.callOffsEnabled : r.callOffsEnabled,
+              callOffs: canEditCallOffsHere ? payload.callOffs : r.callOffs,
+              teamMembers:
+                r.type === 'project'
+                  ? canManageTeam
+                    ? normalizeProjectTeamMembers(payload.teamMembers, nextRep)
+                    : normalizeProjectTeamMembers(r.teamMembers, nextRep)
+                  : [],
+              archived: autoArchive ? true : r.archived,
+            };
+          }),
         };
       }
+      const createdRep = userPerms?.reassignConsultant
+        ? payload.rep
+        : currentUser?.name || payload.rep;
       const newRec: CRMRecord = {
         id: 'rec_' + Date.now(),
         ref: payload.ref,
@@ -582,13 +656,22 @@ export default function App() {
         probability: payload.probability,
         targetDate: payload.targetDate,
         supplier: payload.supplier,
-        rep: userPerms?.reassignConsultant ? payload.rep : currentUser?.name || payload.rep,
+        rep: createdRep,
         location: payload.location,
         callOffsEnabled: userPerms?.editCallOffs ? payload.callOffsEnabled : false,
         callOffs: userPerms?.editCallOffs ? payload.callOffs : [],
         notes: payload.notes,
-        lat: Number((matchedLoc.lat + (Math.random() - 0.5) * 0.01).toFixed(5)),
-        lng: Number((matchedLoc.lng + (Math.random() - 0.5) * 0.01).toFixed(5)),
+        contactIds: Array.isArray(payload.contactIds) ? payload.contactIds : [],
+        teamMembers:
+          payload.type === 'project'
+            ? normalizeProjectTeamMembers(payload.teamMembers, createdRep)
+            : [],
+        lat: hasExplicitCoords
+          ? Number(payload.lat!.toFixed(5))
+          : Number((matchedLoc.lat + (Math.random() - 0.5) * 0.01).toFixed(5)),
+        lng: hasExplicitCoords
+          ? Number(payload.lng!.toFixed(5))
+          : Number((matchedLoc.lng + (Math.random() - 0.5) * 0.01).toFixed(5)),
         archived: autoArchive,
       };
       return {
@@ -720,6 +803,7 @@ export default function App() {
           text,
           dueDate: dueDate || defaultDue,
           assignee: currentUser?.name || 'Nureesha',
+          assignees: [currentUser?.name || 'Nureesha'],
           priority: 'Normal',
           source: 'Manual',
           done: false,
@@ -734,15 +818,17 @@ export default function App() {
     text: string;
     dueDate: string;
     assignee: string;
+    assignees?: string[];
     priority: TaskPriority;
   }) => {
     if (!userPerms?.createAndEditTasks) {
       showToast('Creating tasks is disabled for your role.');
       return;
     }
-    const finalAssignee = userPerms.assignTasksToTeam
-      ? task.assignee
-      : currentUser?.name || task.assignee;
+    const finalAssignees = userPerms.assignTasksToTeam
+      ? normalizeTaskAssignees(task.assignees, task.assignee, currentUser?.name)
+      : [currentUser?.name || task.assignee];
+    const finalAssignee = finalAssignees.join(', ');
     setState((prev) => ({
       ...prev,
       tasks: [
@@ -751,6 +837,7 @@ export default function App() {
           text: task.text,
           dueDate: task.dueDate,
           assignee: finalAssignee,
+          assignees: finalAssignees,
           priority: task.priority,
           source: 'Manual',
           done: false,
@@ -833,16 +920,57 @@ export default function App() {
   };
 
   // Contacts
-  const handleAddContact = (contact: Omit<CRMContact, 'id'>) => {
+  const handleAddContact = (contact: Omit<CRMContact, 'id'>, linkedProjectIds?: string[]) => {
     if (!userPerms?.manageContacts) {
       showToast('Adding contacts is disabled for your role.');
       return;
     }
+    const newId = 'cnt_' + Date.now();
+    const projectSet = new Set(Array.isArray(linkedProjectIds) ? linkedProjectIds : []);
     setState((prev) => ({
       ...prev,
-      contacts: [{ id: 'cnt_' + Date.now(), ...contact }, ...prev.contacts],
+      contacts: [{ id: newId, ...contact }, ...prev.contacts],
+      projects:
+        projectSet.size > 0
+          ? prev.projects.map((r) => {
+              if (r.type !== 'project' || !projectSet.has(r.id)) return r;
+              const existing = Array.isArray(r.contactIds) ? r.contactIds : [];
+              return existing.includes(newId) ? r : { ...r, contactIds: [...existing, newId] };
+            })
+          : prev.projects,
     }));
     showToast('Contact added');
+  };
+
+  const handleUpdateContact = (updated: CRMContact, linkedProjectIds?: string[]) => {
+    if (!userPerms?.manageContacts) {
+      showToast('Editing contacts is disabled for your role.');
+      return;
+    }
+    const hasProjectSync = Array.isArray(linkedProjectIds);
+    const projectSet = new Set(hasProjectSync ? linkedProjectIds : []);
+    setState((prev) => ({
+      ...prev,
+      contacts: prev.contacts.map((c) => (c.id === updated.id ? { ...c, ...updated } : c)),
+      projects: hasProjectSync
+        ? prev.projects.map((r) => {
+            // Only projects are logged/managed from a contact; keep lead connections untouched
+            if (r.type !== 'project') return r;
+            if (!canUserViewRecord(r, currentUser?.name, userPerms.recordViewScope)) return r;
+            const existing = Array.isArray(r.contactIds) ? r.contactIds : [];
+            const shouldLink = projectSet.has(r.id);
+            const currentlyLinked = existing.includes(updated.id);
+            if (shouldLink && !currentlyLinked) {
+              return { ...r, contactIds: [...existing, updated.id] };
+            }
+            if (!shouldLink && currentlyLinked) {
+              return { ...r, contactIds: existing.filter((id) => id !== updated.id) };
+            }
+            return r;
+          })
+        : prev.projects,
+    }));
+    showToast(`Updated contact: ${updated.name}`);
   };
 
   const handleDeleteContact = (id: string) => {
@@ -853,6 +981,11 @@ export default function App() {
     setState((prev) => ({
       ...prev,
       contacts: prev.contacts.filter((c) => c.id !== id),
+      projects: prev.projects.map((r) =>
+        Array.isArray(r.contactIds) && r.contactIds.includes(id)
+          ? { ...r, contactIds: r.contactIds.filter((cid) => cid !== id) }
+          : r
+      ),
     }));
     showToast('Contact removed');
   };
@@ -883,11 +1016,34 @@ export default function App() {
         ...prev,
         projects:
           field === 'name'
-            ? prev.projects.map((r) => (r.rep === oldName ? { ...r, rep: value } : r))
+            ? prev.projects.map((r) => {
+                const nextRep = r.rep === oldName ? value : r.rep;
+                const nextTeam = Array.isArray(r.teamMembers)
+                  ? r.teamMembers.map((tm) =>
+                      tm.name === oldName ? { ...tm, name: value } : tm
+                    )
+                  : r.teamMembers;
+                return nextRep !== r.rep || nextTeam !== r.teamMembers
+                  ? { ...r, rep: nextRep, teamMembers: nextTeam }
+                  : r;
+              })
             : prev.projects,
+        contacts:
+          field === 'name'
+            ? prev.contacts.map((c) =>
+                Array.isArray(c.salesReps) && c.salesReps.includes(oldName)
+                  ? { ...c, salesReps: c.salesReps.map((s) => (s === oldName ? value : s)) }
+                  : c
+              )
+            : prev.contacts,
         tasks:
           field === 'name'
-            ? prev.tasks.map((t) => (t.assignee === oldName ? { ...t, assignee: value } : t))
+            ? prev.tasks.map((t) => {
+                const list = getTaskAssignees(t);
+                if (!list.includes(oldName)) return t;
+                const renamed = list.map((a) => (a === oldName ? value : a));
+                return { ...t, assignee: renamed.join(', '), assignees: renamed };
+              })
             : prev.tasks,
         settings: { ...prev.settings, users: updatedUsers },
       };
@@ -1139,11 +1295,11 @@ export default function App() {
     : null;
 
   return (
-    <div className="crm-sharp min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="crm-sharp h-dvh lg:h-auto lg:min-h-screen flex flex-col overflow-hidden lg:overflow-visible bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {/* ==================== TOP NAVBAR ==================== */}
       <header
         id="app-header"
-        className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800"
+        className="shrink-0 sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800"
       >
         <div className="max-w-[1600px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -1183,7 +1339,7 @@ export default function App() {
                   showToast(
                     next
                       ? 'Financial values blurred'
-                      : 'Financial values visible (auto-blurs in 5 min)'
+                      : 'Financial values visible (blurs after 3 min inactivity)'
                   );
                   return { ...prev, privacyBlur: next };
                 });
@@ -1315,7 +1471,10 @@ export default function App() {
       </header>
 
       {/* ==================== MAIN APP SHELL ==================== */}
-      <div id="app-shell" className="max-w-[1600px] mx-auto flex min-h-[calc(100vh-4rem)]">
+      <div
+        id="app-shell"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain lg:overflow-visible w-full max-w-[1600px] mx-auto flex lg:min-h-[calc(100vh-4rem)]"
+      >
         {mobileSidebarOpen && (
           <div
             onClick={() => setMobileSidebarOpen(false)}
@@ -1328,7 +1487,9 @@ export default function App() {
           id="app-sidebar"
           className={`${
             mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full'
-          } lg:translate-x-0 flex flex-col justify-between w-72 lg:w-64 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 fixed inset-y-0 left-0 z-50 lg:sticky lg:top-16 h-screen lg:h-[calc(100vh-4rem)] overflow-y-auto lg:overflow-hidden lg:z-20 transition-transform duration-200 ease-out shadow-2xl lg:shadow-none`}
+          } lg:translate-x-0 flex flex-col justify-between w-72 ${
+            sidebarCollapsed ? 'lg:w-[72px] lg:px-2.5 lg:py-4' : 'lg:w-64 lg:p-4'
+          } shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 fixed inset-y-0 left-0 z-50 lg:sticky lg:top-16 h-screen lg:h-[calc(100vh-4rem)] overflow-y-auto lg:overflow-hidden lg:z-20 transition-all duration-200 ease-out shadow-2xl lg:shadow-none`}
         >
           <div className="space-y-4">
             <div className="flex lg:hidden items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
@@ -1344,19 +1505,47 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <div
+              className={`hidden lg:flex items-center ${
+                sidebarCollapsed ? 'justify-center' : 'justify-between'
+              } pb-2.5 border-b border-slate-200 dark:border-slate-800`}
+            >
+              {!sidebarCollapsed && (
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">
+                  Navigation
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed((v) => !v)}
+                className="p-1.5 border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                title={sidebarCollapsed ? 'Show sidebar labels' : 'Hide sidebar labels (icons only)'}
+                aria-label={sidebarCollapsed ? 'Expand sidebar navigation' : 'Collapse sidebar navigation'}
+              >
+                {sidebarCollapsed ? (
+                  <PanelLeftOpen className="w-4 h-4" />
+                ) : (
+                  <PanelLeftClose className="w-4 h-4" />
+                )}
+              </button>
+            </div>
             <nav className="space-y-1 overflow-hidden">
             {userPerms.viewDashboard && (
               <button
                 type="button"
                 onClick={() => handleSwitchTab('dashboard')}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                title={sidebarCollapsed ? 'Dashboard' : undefined}
+                aria-label="Dashboard"
+                className={`w-full flex items-center gap-3 px-3.5 ${
+                  sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''
+                } py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'dashboard'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <LayoutDashboard className="w-4 h-4 shrink-0" />
-                <span>Dashboard</span>
+                <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Dashboard</span>
               </button>
             )}
 
@@ -1364,16 +1553,25 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleSwitchTab('leads')}
-                className={`w-full flex items-center justify-between px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                title={sidebarCollapsed ? `Leads (${leadCount})` : undefined}
+                aria-label={`Leads (${leadCount})`}
+                className={`w-full flex items-center justify-between px-3.5 ${
+                  sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''
+                } py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'leads'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <span className="flex items-center gap-3">
-                  <Target className="w-4 h-4 shrink-0" /> Leads
+                  <Target className="w-4 h-4 shrink-0" />
+                  <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Leads</span>
                 </span>
-                <span className="px-2 py-0.5 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">
+                <span
+                  className={`${
+                    sidebarCollapsed ? 'lg:hidden' : ''
+                  } px-2 py-0.5 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono`}
+                >
                   {leadCount}
                 </span>
               </button>
@@ -1383,16 +1581,25 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleSwitchTab('projects')}
-                className={`w-full flex items-center justify-between px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                title={sidebarCollapsed ? `Projects (${projectCount})` : undefined}
+                aria-label={`Projects (${projectCount})`}
+                className={`w-full flex items-center justify-between px-3.5 ${
+                  sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''
+                } py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'projects'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <span className="flex items-center gap-3">
-                  <Briefcase className="w-4 h-4 shrink-0" /> Projects
+                  <Briefcase className="w-4 h-4 shrink-0" />
+                  <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Projects</span>
                 </span>
-                <span className="px-2 py-0.5 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">
+                <span
+                  className={`${
+                    sidebarCollapsed ? 'lg:hidden' : ''
+                  } px-2 py-0.5 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono`}
+                >
                   {projectCount}
                 </span>
               </button>
@@ -1402,16 +1609,25 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleSwitchTab('tasks')}
-                className={`w-full flex items-center justify-between px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                title={sidebarCollapsed ? `Tasks (${openTasksCount})` : undefined}
+                aria-label={`Tasks (${openTasksCount})`}
+                className={`w-full flex items-center justify-between px-3.5 ${
+                  sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''
+                } py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'tasks'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <span className="flex items-center gap-3">
-                  <CheckSquare className="w-4 h-4 shrink-0" /> Tasks
+                  <CheckSquare className="w-4 h-4 shrink-0" />
+                  <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Tasks</span>
                 </span>
-                <span className="px-2 py-0.5 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">
+                <span
+                  className={`${
+                    sidebarCollapsed ? 'lg:hidden' : ''
+                  } px-2 py-0.5 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono`}
+                >
                   {openTasksCount}
                 </span>
               </button>
@@ -1421,14 +1637,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleSwitchTab('map')}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                title={sidebarCollapsed ? 'Map' : undefined}
+                aria-label="Map"
+                className={`w-full flex items-center gap-3 px-3.5 ${
+                  sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''
+                } py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'map'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <MapPin className="w-4 h-4 shrink-0" />
-                <span>Map</span>
+                <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Map</span>
               </button>
             )}
 
@@ -1436,14 +1656,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleSwitchTab('contacts')}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                title={sidebarCollapsed ? 'Contacts' : undefined}
+                aria-label="Contacts"
+                className={`w-full flex items-center gap-3 px-3.5 ${
+                  sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''
+                } py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'contacts'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <Users className="w-4 h-4 shrink-0" />
-                <span>Contacts</span>
+                <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Contacts</span>
               </button>
             )}
 
@@ -1451,14 +1675,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleSwitchTab('reports')}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                title={sidebarCollapsed ? 'Reports' : undefined}
+                aria-label="Reports"
+                className={`w-full flex items-center gap-3 px-3.5 ${
+                  sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''
+                } py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'reports'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <FileSpreadsheet className="w-4 h-4 shrink-0" />
-                <span>Reports</span>
+                <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Reports</span>
               </button>
             )}
 
@@ -1466,16 +1694,25 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleSwitchTab('archive')}
-                className={`w-full flex items-center justify-between px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                title={sidebarCollapsed ? `Archive (${archiveCount})` : undefined}
+                aria-label={`Archive (${archiveCount})`}
+                className={`w-full flex items-center justify-between px-3.5 ${
+                  sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''
+                } py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'archive'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <span className="flex items-center gap-3">
-                  <Archive className="w-4 h-4 shrink-0" /> Archive
+                  <Archive className="w-4 h-4 shrink-0" />
+                  <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Archive</span>
                 </span>
-                <span className="px-2 py-0.5 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">
+                <span
+                  className={`${
+                    sidebarCollapsed ? 'lg:hidden' : ''
+                  } px-2 py-0.5 text-[10px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono`}
+                >
                   {archiveCount}
                 </span>
               </button>
@@ -1485,14 +1722,18 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleSwitchTab('settings')}
-                className={`hidden lg:flex w-full items-center gap-3 px-3.5 py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+                title={sidebarCollapsed ? 'Settings' : undefined}
+                aria-label="Settings"
+                className={`hidden lg:flex w-full items-center gap-3 px-3.5 ${
+                  sidebarCollapsed ? 'lg:justify-center lg:px-0' : ''
+                } py-2.5 text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
                   activeTab === 'settings'
                     ? 'bg-indigo-600 text-white'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <Sliders className="w-4 h-4 shrink-0" />
-                <span>Settings</span>
+                <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Settings</span>
               </button>
             )}
           </nav>
@@ -1501,7 +1742,24 @@ export default function App() {
 
           {/* Active User Card */}
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-            <div className="p-3 bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80">
+            {sidebarCollapsed && (
+              <div
+                title={`${currentUser.name} (${currentUser.role})`}
+                className="hidden lg:flex w-9 h-9 mx-auto items-center justify-center bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-black text-indigo-600 dark:text-indigo-400"
+              >
+                {currentUser.name
+                  .split(/\s+/)
+                  .filter(Boolean)
+                  .slice(0, 2)
+                  .map((p) => p[0]?.toUpperCase() || '')
+                  .join('') || 'U'}
+              </div>
+            )}
+            <div
+              className={`${
+                sidebarCollapsed ? 'lg:hidden' : ''
+              } p-3 bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80`}
+            >
               <div className="text-xs font-black text-slate-900 dark:text-white truncate">
                 {currentUser.name}
               </div>
@@ -1515,15 +1773,25 @@ export default function App() {
             <button
               type="button"
               onClick={handleLogout}
-              className="w-full py-2 px-3 border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 dark:hover:bg-rose-950/40 transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              title={sidebarCollapsed ? 'Switch User / Sign Out' : undefined}
+              aria-label="Switch User / Sign Out"
+              className={`w-full py-2 px-3 ${
+                sidebarCollapsed ? 'lg:px-0' : ''
+              } border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 dark:hover:bg-rose-950/40 transition-colors flex items-center justify-center gap-2 cursor-pointer`}
             >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Switch User / Sign Out</span>
+              <LogOut className="w-3.5 h-3.5 shrink-0" />
+              <span className={sidebarCollapsed ? 'lg:hidden' : ''}>Switch User / Sign Out</span>
             </button>
           </div>
         </aside>
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-8 min-w-0">
+        <main
+          className={
+            activeTab === 'map'
+              ? 'flex-1 p-3 sm:p-5 lg:p-6 min-w-0 flex flex-col h-full lg:h-[calc(100dvh-4rem)] min-h-0'
+              : 'flex-1 p-4 sm:p-6 lg:p-8 pb-6 lg:pb-8 min-w-0'
+          }
+        >
           {activeTab === 'dashboard' && userPerms.viewDashboard && (
             <DashboardView
               currentUser={currentUser}
@@ -1579,7 +1847,7 @@ export default function App() {
           )}
 
           {userPerms.viewMap && (
-            <div className={activeTab === 'map' ? 'block' : 'hidden'}>
+            <div className={activeTab === 'map' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
               <SiteMapView
                 active={activeTab === 'map'}
                 currentUser={currentUser}
@@ -1597,8 +1865,12 @@ export default function App() {
             <ContactsView
               perms={userPerms}
               contacts={state.contacts}
+              users={state.settings.users}
+              records={visibleAllRecords}
               onAddContact={handleAddContact}
+              onUpdateContact={handleUpdateContact}
               onDeleteContact={handleDeleteContact}
+              onOpenRecord={handleOpenRecord}
             />
           )}
 
@@ -1775,14 +2047,13 @@ export default function App() {
                   const nextSuppliers = [...prev.settings.suppliers, sup];
                   return {
                     ...prev,
-                    projects: syncDemoRecordsWithSuppliers(prev.projects, nextSuppliers),
                     settings: {
                       ...prev.settings,
                       suppliers: nextSuppliers,
                     },
                   };
                 });
-                showToast(`Added supplier: ${sup} (demo pipeline updated)`);
+                showToast(`Added supplier: ${sup}`);
               }}
               onRemoveSupplier={(sup) => {
                 if (!userPerms.manageSettingsAndUsers || state.settings.suppliers.length <= 1) return;
@@ -1794,7 +2065,7 @@ export default function App() {
                   );
                   return {
                     ...prev,
-                    projects: syncDemoRecordsWithSuppliers(reassigned, nextSuppliers),
+                    projects: reassigned,
                     settings: {
                       ...prev.settings,
                       suppliers: nextSuppliers,
@@ -1823,36 +2094,6 @@ export default function App() {
                 URL.revokeObjectURL(url);
                 showToast('JSON workspace backup exported');
               }}
-              onResetDemo={async () => {
-                if (!userPerms.manageSettingsAndUsers) return;
-                if (d1Mode && d1Token) {
-                  try {
-                    const seeded = await d1SeedDemoData(d1Token);
-                    skipNextD1SyncRef.current = true;
-                    setState((prev) => ({
-                      ...prev,
-                      projects: seeded.projects,
-                      contacts: seeded.contacts,
-                      tasks: seeded.tasks,
-                      notifications: seeded.notifications,
-                      settings: seeded.settings,
-                    }));
-                    showToast('Restored 100 fresh demo records in Cloudflare D1');
-                  } catch (err) {
-                    showToast(err instanceof Error ? err.message : 'Unable to reset D1 demo data');
-                  }
-                  return;
-                }
-                const def = createDefaultState(state.settings);
-                setState({
-                  ...def,
-                  currentUserId: state.currentUserId,
-                  darkMode: state.darkMode,
-                  reportOrientation: state.reportOrientation,
-                  settings: state.settings,
-                });
-                showToast('Restored 100 fresh demo records across active suppliers');
-              }}
               onSwitchTab={handleSwitchTab}
             />
             ))}
@@ -1865,6 +2106,7 @@ export default function App() {
         record={modalRecord}
         defaultType={modalDefaultType}
         allRecords={state.projects}
+        contacts={state.contacts}
         currentUser={currentUser}
         perms={userPerms}
         settings={state.settings}
@@ -1884,10 +2126,17 @@ export default function App() {
           initialPrompt={assistantInitialPrompt}
           currentUser={currentUser}
           perms={userPerms}
+          settings={state.settings}
           visibleActiveRecords={visibleActiveRecords}
+          visibleAllRecords={visibleAllRecords}
+          visibleTasks={visibleTasks}
+          contacts={state.contacts}
+          reportOrientation={state.reportOrientation || 'portrait'}
           onClose={() => setAssistantOpen(false)}
           onGenerateTasks={handleGenerateAssistantTasks}
           onOpenRecord={handleOpenRecord}
+          onSwitchTab={handleSwitchTab}
+          onPrintHTML={handlePrintHTML}
           onToast={showToast}
         />
       )}
@@ -1952,7 +2201,7 @@ export default function App() {
       {mobileNotificationsOpen && (
         <div
           id="mobile-notification-sheet"
-          className="fixed bottom-16 inset-x-3 z-40 lg:hidden bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden no-print"
+          className="fixed bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] inset-x-3 z-40 lg:hidden bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden no-print"
         >
           <div className="p-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
             <span className="text-xs font-black uppercase tracking-wider">
@@ -2009,7 +2258,7 @@ export default function App() {
       <nav
         id="mobile-bottom-nav"
         aria-label="Mobile Quick Tools"
-        className={`fixed bottom-0 inset-x-0 z-30 lg:hidden bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 grid ${
+        className={`shrink-0 relative z-40 w-full lg:hidden bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 shadow-[0_-4px_16px_rgba(15,23,42,0.08)] grid ${
           userPerms.assistantLevel !== 'none' ? 'grid-cols-4' : 'grid-cols-3'
         } no-print`}
       >
@@ -2024,7 +2273,7 @@ export default function App() {
               showToast(
                 next
                   ? 'Financial values blurred'
-                  : 'Financial values visible (auto-blurs in 5 min)'
+                  : 'Financial values visible (blurs after 3 min inactivity)'
               );
               return { ...prev, privacyBlur: next };
             });

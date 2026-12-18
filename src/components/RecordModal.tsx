@@ -1,31 +1,48 @@
-import React, { useEffect, useState } from 'react';
-import { ClipboardCheck, FileBarChart2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ClipboardCheck, Eye, FileBarChart2, Loader2, MapPin, Pencil, Plus, Search, UserPlus, Users, X } from 'lucide-react';
 import type {
+  CRMContact,
   CRMRecord,
   CRMSettings,
   CRMUser,
   ProjectCallOff,
+  ProjectTeamMember,
   RecordType,
   ReportOrientation,
   RolePermissionProfile,
+  TeamMemberAccess,
 } from '../types/crm';
 import {
+  canUserEditRecord,
   escapeHTML,
   formatStageDisplay,
   formatZAR,
   generateNextSystemRef,
   getEarliestCallOffDate,
   getProjectCallOffMetrics,
+  getProjectTeamMemberAccess,
   getStageLabel,
   getStageProbability,
   getTodayISODate,
+  normalizeProjectTeamMembers,
+  WC_LOCATIONS,
 } from '../data/crmData';
+
+interface AddressSuggestion {
+  id: string;
+  shortLabel: string;
+  fullLabel: string;
+  lat: number;
+  lng: number;
+  source: 'hub' | 'osm';
+}
 
 interface RecordModalProps {
   open: boolean;
   record: CRMRecord | null;
   defaultType: RecordType;
   allRecords: CRMRecord[];
+  contacts: CRMContact[];
   currentUser: CRMUser;
   perms: RolePermissionProfile;
   settings: CRMSettings;
@@ -43,9 +60,13 @@ interface RecordModalProps {
     supplier: string;
     rep: string;
     location: string;
+    lat?: number;
+    lng?: number;
     callOffsEnabled: boolean;
     callOffs: ProjectCallOff[];
     notes: string;
+    contactIds: string[];
+    teamMembers: ProjectTeamMember[];
   }) => void;
   onConvertLead: (id: string) => void;
   onCompleteProject: (id: string) => void;
@@ -59,6 +80,7 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   record,
   defaultType,
   allRecords,
+  contacts,
   currentUser,
   perms,
   settings,
@@ -71,10 +93,17 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   onToast,
 }) => {
   const type: RecordType = record ? record.type : defaultType;
+  const myTeamAccess = record ? getProjectTeamMemberAccess(record, currentUser.name) : null;
+  const isProjectTeamWrite = myTeamAccess === 'edit';
   const editable = record
-    ? perms.editScope === 'all' || (perms.editScope === 'own' && record.rep === currentUser.name)
+    ? canUserEditRecord(record, currentUser.name, perms.editScope)
     : perms.createRecords;
-  const canEditCallOffs = editable && perms.editCallOffs;
+  const canManageTeamMembers =
+    type === 'project' &&
+    (record
+      ? record.rep === currentUser.name || perms.editScope === 'all'
+      : perms.createRecords);
+  const canEditCallOffs = editable && (perms.editCallOffs || isProjectTeamWrite);
   const canReassign = editable && perms.reassignConsultant;
   const canConvert = editable && perms.convertLeadToProject;
   const canArchiveOrComplete = editable && perms.archiveAndCompleteRecords;
@@ -91,7 +120,22 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   const [supplier, setSupplier] = useState(settings.suppliers[0] || '');
   const [rep, setRep] = useState(currentUser.name);
   const [location, setLocation] = useState('Cape Town CBD');
+  const [pinnedCoords, setPinnedCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [coordsDirty, setCoordsDirty] = useState(false);
+  const [addressEdited, setAddressEdited] = useState(false);
+  const [showAddressDropdown, setShowAddressDropdown] = useState(false);
+  const [addressSearching, setAddressSearching] = useState(false);
+  const [osmSuggestions, setOsmSuggestions] = useState<AddressSuggestion[]>([]);
+  const addressContainerRef = useRef<HTMLDivElement | null>(null);
   const [notes, setNotes] = useState('');
+  const [selectedContactIds, setSelectedContactIds] = useState<string[]>([]);
+  const [contactSearch, setContactSearch] = useState('');
+  const [pendingContactId, setPendingContactId] = useState('');
+  const [showContactDropdown, setShowContactDropdown] = useState(false);
+  const contactSearchContainerRef = useRef<HTMLDivElement | null>(null);
+  const [teamMembers, setTeamMembers] = useState<ProjectTeamMember[]>([]);
+  const [pendingTeamMember, setPendingTeamMember] = useState('');
+  const [pendingTeamAccess, setPendingTeamAccess] = useState<TeamMemberAccess>('view');
 
   const [callOffsEnabled, setCallOffsEnabled] = useState(false);
   const [callOffsDraft, setCallOffsDraft] = useState<ProjectCallOff[]>([]);
@@ -118,7 +162,29 @@ export const RecordModal: React.FC<RecordModalProps> = ({
     setSupplier(record ? record.supplier : settings.suppliers[0] || '');
     setRep(record ? record.rep : currentUser.name || consultants[0]?.name || '');
     setLocation(record ? record.location : 'Cape Town CBD');
+    setPinnedCoords(
+      record && typeof record.lat === 'number' && typeof record.lng === 'number'
+        ? { lat: record.lat, lng: record.lng }
+        : { lat: WC_LOCATIONS[0].lat, lng: WC_LOCATIONS[0].lng }
+    );
+    setCoordsDirty(false);
+    setAddressEdited(false);
+    setShowAddressDropdown(false);
+    setOsmSuggestions([]);
+    setAddressSearching(false);
     setNotes(record ? record.notes || '' : '');
+    setSelectedContactIds(record && Array.isArray(record.contactIds) ? [...record.contactIds] : []);
+    setContactSearch('');
+    setPendingContactId('');
+    setShowContactDropdown(false);
+    const initRep = record ? record.rep : currentUser.name || consultants[0]?.name || '';
+    setTeamMembers(
+      initType === 'project' && record
+        ? normalizeProjectTeamMembers(record.teamMembers, initRep)
+        : []
+    );
+    setPendingTeamMember('');
+    setPendingTeamAccess('view');
 
     const draft =
       record && Array.isArray(record.callOffs) ? record.callOffs.map((c) => ({ ...c })) : [];
@@ -129,6 +195,255 @@ export const RecordModal: React.FC<RecordModalProps> = ({
     setCoValue('');
     setCoDelNr('');
   }, [open, record, defaultType]);
+
+  const validContactIds = useMemo(() => new Set(contacts.map((c) => c.id)), [contacts]);
+  const activeSelectedContactIds = useMemo(
+    () => selectedContactIds.filter((id) => validContactIds.has(id)),
+    [selectedContactIds, validContactIds]
+  );
+  const connectedContactsList = useMemo(
+    () => contacts.filter((c) => activeSelectedContactIds.includes(c.id)),
+    [contacts, activeSelectedContactIds]
+  );
+  const filteredContactsPicker = useMemo(() => {
+    const q = contactSearch.trim().toLowerCase();
+    if (!q) return [];
+    return contacts.filter(
+      (c) =>
+        !activeSelectedContactIds.includes(c.id) &&
+        `${c.name} ${c.company} ${c.role} ${(c.salesReps || []).join(' ')}`
+          .toLowerCase()
+          .includes(q)
+    );
+  }, [contacts, contactSearch, activeSelectedContactIds]);
+
+  const toggleContactConnection = (contactId: string) => {
+    if (!editable) return;
+    setSelectedContactIds((prev) =>
+      prev.includes(contactId) ? prev.filter((id) => id !== contactId) : [...prev, contactId]
+    );
+  };
+
+  const resolvedContactToAdd = useMemo(() => {
+    if (pendingContactId && !activeSelectedContactIds.includes(pendingContactId)) {
+      return contacts.find((c) => c.id === pendingContactId) || null;
+    }
+    if (filteredContactsPicker.length === 1) {
+      return filteredContactsPicker[0];
+    }
+    const q = contactSearch.trim().toLowerCase();
+    if (!q) return null;
+    return (
+      filteredContactsPicker.find((c) => c.name.trim().toLowerCase() === q) || null
+    );
+  }, [pendingContactId, activeSelectedContactIds, contacts, filteredContactsPicker, contactSearch]);
+
+  const handleAddContactToRecord = () => {
+    if (!editable || !resolvedContactToAdd) return;
+    setSelectedContactIds((prev) =>
+      prev.includes(resolvedContactToAdd.id) ? prev : [...prev, resolvedContactToAdd.id]
+    );
+    setPendingContactId('');
+    setContactSearch('');
+    setShowContactDropdown(false);
+  };
+
+  const activeTeamMembers = useMemo(
+    () => (type === 'project' ? normalizeProjectTeamMembers(teamMembers, rep) : []),
+    [type, teamMembers, rep]
+  );
+
+  const availableTeamUsers = useMemo(() => {
+    const assignedNames = new Set(activeTeamMembers.map((tm) => tm.name.toLowerCase()));
+    const repLower = rep.trim().toLowerCase();
+    return settings.users.filter((u) => {
+      const uLower = u.name.trim().toLowerCase();
+      return uLower !== repLower && !assignedNames.has(uLower);
+    });
+  }, [settings.users, activeTeamMembers, rep]);
+
+  const userRoleLookup = useMemo(() => {
+    const map = new Map<string, string>();
+    settings.users.forEach((u) => map.set(u.name.trim().toLowerCase(), u.role));
+    return map;
+  }, [settings.users]);
+
+  const handleAddTeamMember = () => {
+    if (!canManageTeamMembers || !pendingTeamMember) return;
+    setTeamMembers((prev) =>
+      normalizeProjectTeamMembers(
+        [...prev, { name: pendingTeamMember, access: pendingTeamAccess }],
+        rep
+      )
+    );
+    setPendingTeamMember('');
+  };
+
+  const handleChangeTeamMemberAccess = (memberName: string, access: TeamMemberAccess) => {
+    if (!canManageTeamMembers) return;
+    setTeamMembers((prev) =>
+      prev.map((tm) => (tm.name === memberName ? { ...tm, access } : tm))
+    );
+  };
+
+  const handleRemoveTeamMember = (memberName: string) => {
+    if (!canManageTeamMembers) return;
+    setTeamMembers((prev) => prev.filter((tm) => tm.name !== memberName));
+  };
+
+  const localHubSuggestions = useMemo<AddressSuggestion[]>(() => {
+    const q = location.trim().toLowerCase();
+    const matches = q
+      ? WC_LOCATIONS.filter((h) => h.name.toLowerCase().includes(q))
+      : [...WC_LOCATIONS];
+    return matches.slice(0, 5).map((h) => ({
+      id: `hub_${h.name}`,
+      shortLabel: h.name,
+      fullLabel: `${h.name}, Western Cape, South Africa`,
+      lat: h.lat,
+      lng: h.lng,
+      source: 'hub',
+    }));
+  }, [location]);
+
+  const fetchNominatimAddresses = async (
+    queryText: string,
+    signal?: AbortSignal
+  ): Promise<AddressSuggestion[]> => {
+    const trimmed = queryText.trim();
+    if (trimmed.length < 3) return [];
+    const url =
+      `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=5&countrycodes=za&viewbox=17.8,-34.4,19.6,-33.2&q=` +
+      encodeURIComponent(trimmed);
+    const res = await fetch(url, {
+      signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as Array<{
+      place_id?: number;
+      display_name?: string;
+      lat?: string;
+      lon?: string;
+      address?: Record<string, string>;
+    }>;
+    if (!Array.isArray(data)) return [];
+    return data
+      .filter((item) => item.lat && item.lon)
+      .map((item, idx) => {
+        const addr = item.address || {};
+        const street = [addr.house_number, addr.road].filter(Boolean).join(' ').trim();
+        const area = addr.suburb || addr.neighbourhood || addr.town || addr.city || addr.county || '';
+        const parts = String(item.display_name || '')
+          .split(',')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        const shortLabel =
+          [street, area].filter(Boolean).join(', ') ||
+          parts.slice(0, 2).join(', ') ||
+          trimmed;
+        return {
+          id: `osm_${item.place_id ?? idx}`,
+          shortLabel,
+          fullLabel: item.display_name || shortLabel,
+          lat: Number(parseFloat(String(item.lat)).toFixed(5)),
+          lng: Number(parseFloat(String(item.lon)).toFixed(5)),
+          source: 'osm',
+        };
+      });
+  };
+
+  useEffect(() => {
+    if (!open || !showAddressDropdown || !addressEdited) return;
+    const q = location.trim();
+    if (q.length < 3) {
+      setOsmSuggestions([]);
+      setAddressSearching(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setAddressSearching(true);
+    const timer = setTimeout(() => {
+      fetchNominatimAddresses(q, controller.signal)
+        .then((results) => {
+          setOsmSuggestions(results);
+        })
+        .catch(() => {
+          // Ignore abort / network errors gracefully
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setAddressSearching(false);
+          }
+        });
+    }, 350);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, showAddressDropdown, addressEdited, location]);
+
+  useEffect(() => {
+    if (!showAddressDropdown && !showContactDropdown) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        addressContainerRef.current &&
+        !addressContainerRef.current.contains(e.target as Node)
+      ) {
+        setShowAddressDropdown(false);
+      }
+      if (
+        contactSearchContainerRef.current &&
+        !contactSearchContainerRef.current.contains(e.target as Node)
+      ) {
+        setShowContactDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [showAddressDropdown, showContactDropdown]);
+
+  const combinedSuggestions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: AddressSuggestion[] = [];
+    [...osmSuggestions, ...localHubSuggestions].forEach((item) => {
+      const key = `${item.shortLabel.toLowerCase()}_${item.lat.toFixed(3)}_${item.lng.toFixed(3)}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push(item);
+    });
+    return list;
+  }, [osmSuggestions, localHubSuggestions]);
+
+  const selectAddressSuggestion = (item: AddressSuggestion) => {
+    setLocation(item.shortLabel);
+    setPinnedCoords({ lat: item.lat, lng: item.lng });
+    setCoordsDirty(true);
+    setAddressEdited(false);
+    setShowAddressDropdown(false);
+  };
+
+  const handleManualAddressSearch = async () => {
+    const q = location.trim();
+    if (!q) return;
+    setShowAddressDropdown(true);
+    setAddressEdited(true);
+    if (q.length < 3) return;
+    setAddressSearching(true);
+    try {
+      const results = await fetchNominatimAddresses(q);
+      setOsmSuggestions(results);
+      if (results.length === 1) {
+        selectAddressSuggestion(results[0]);
+      }
+    } catch {
+      // keep local suggestions on offline fallback
+    } finally {
+      setAddressSearching(false);
+    }
+  };
 
   if (!open) return null;
 
@@ -336,12 +651,43 @@ export const RecordModal: React.FC<RecordModalProps> = ({
     onPrintHTML(html, 'portrait');
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editable) {
       onToast('Your role does not allow editing this record.');
       return;
     }
+
+    const cleanLocation = location.trim() || 'Cape Town CBD';
+    let finalLat = coordsDirty ? pinnedCoords?.lat : undefined;
+    let finalLng = coordsDirty ? pinnedCoords?.lng : undefined;
+
+    if (addressEdited && !coordsDirty) {
+      const lowerLoc = cleanLocation.toLowerCase();
+      const hubMatch = WC_LOCATIONS.find((h) => lowerLoc.includes(h.name.toLowerCase()));
+      if (hubMatch) {
+        finalLat = hubMatch.lat;
+        finalLng = hubMatch.lng;
+      } else if (osmSuggestions.length > 0) {
+        finalLat = osmSuggestions[0].lat;
+        finalLng = osmSuggestions[0].lng;
+      } else if (cleanLocation.length >= 3) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 1800);
+        try {
+          const results = await fetchNominatimAddresses(cleanLocation, controller.signal);
+          if (results.length > 0) {
+            finalLat = results[0].lat;
+            finalLng = results[0].lng;
+          }
+        } catch {
+          // Graceful fallback to App.tsx default hub pinning
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      }
+    }
+
     onSave({
       id: record?.id,
       ref: systemRef,
@@ -354,10 +700,14 @@ export const RecordModal: React.FC<RecordModalProps> = ({
       targetDate: effectiveDate,
       supplier,
       rep,
-      location: location.trim() || 'Cape Town CBD',
+      location: cleanLocation,
+      lat: finalLat,
+      lng: finalLng,
       callOffsEnabled: isCallOffScheduleActive,
       callOffs: isCallOffScheduleActive ? callOffsDraft : [],
       notes: notes.trim(),
+      contactIds: activeSelectedContactIds,
+      teamMembers: type === 'project' ? activeTeamMembers : [],
     });
   };
 
@@ -542,12 +892,16 @@ export const RecordModal: React.FC<RecordModalProps> = ({
             </div>
             <div>
               <label className="block font-bold uppercase tracking-wider text-slate-500 mb-1">
-                Consultant
+                {type === 'project' ? 'Consultant (Assignee)' : 'Consultant'}
               </label>
               <select
                 value={rep}
                 disabled={!canReassign && (Boolean(record) || !perms.reassignConsultant)}
-                onChange={(e) => setRep(e.target.value)}
+                onChange={(e) => {
+                  const nextRep = e.target.value;
+                  setRep(nextRep);
+                  setTeamMembers((prev) => normalizeProjectTeamMembers(prev, nextRep));
+                }}
                 className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 disabled:opacity-60"
               >
                 {consultants.map((u) => (
@@ -557,18 +911,113 @@ export const RecordModal: React.FC<RecordModalProps> = ({
                 ))}
               </select>
             </div>
-            <div>
+            <div ref={addressContainerRef} className="relative">
               <label className="block font-bold uppercase tracking-wider text-slate-500 mb-1">
-                Suburb / Area
+                Address / Map Search
               </label>
-              <input
-                type="text"
-                disabled={!editable}
-                value={location}
-                onChange={(e) => setLocation(e.target.value)}
-                placeholder="e.g. Century City"
-                className="w-full px-3 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 disabled:opacity-60"
-              />
+              <div className="relative flex items-center">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+                <input
+                  type="text"
+                  disabled={!editable}
+                  value={location}
+                  onFocus={() => {
+                    if (editable) setShowAddressDropdown(true);
+                  }}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setLocation(nextVal);
+                    setAddressEdited(true);
+                    setCoordsDirty(false);
+                    setShowAddressDropdown(true);
+                    const hub = WC_LOCATIONS.find(
+                      (h) => h.name.toLowerCase() === nextVal.trim().toLowerCase()
+                    );
+                    if (hub) {
+                      setPinnedCoords({ lat: hub.lat, lng: hub.lng });
+                      setCoordsDirty(true);
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      if (showAddressDropdown && combinedSuggestions.length > 0 && osmSuggestions.length > 0) {
+                        selectAddressSuggestion(osmSuggestions[0]);
+                      } else {
+                        handleManualAddressSearch();
+                      }
+                    } else if (e.key === 'Escape') {
+                      setShowAddressDropdown(false);
+                    }
+                  }}
+                  placeholder="Search street address or suburb..."
+                  className="w-full pl-8 pr-8 py-2 border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                />
+                {editable && (
+                  <button
+                    type="button"
+                    onClick={handleManualAddressSearch}
+                    title="Search address on map"
+                    className="absolute right-2 p-1 text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+                  >
+                    {addressSearching ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                    ) : (
+                      <MapPin
+                        className={`w-3.5 h-3.5 ${
+                          pinnedCoords
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-400'
+                        }`}
+                      />
+                    )}
+                  </button>
+                )}
+              </div>
+
+              {pinnedCoords && (
+                <div className="mt-1 flex items-center gap-1 text-[10px] font-mono text-emerald-700 dark:text-emerald-400 truncate">
+                  <MapPin className="w-2.5 h-2.5 shrink-0" />
+                  <span>
+                    Map Pin: {pinnedCoords.lat.toFixed(4)}, {pinnedCoords.lng.toFixed(4)}
+                  </span>
+                </div>
+              )}
+
+              {editable && showAddressDropdown && (combinedSuggestions.length > 0 || addressSearching) && (
+                <div className="absolute z-30 left-0 right-0 mt-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 shadow-xl max-h-52 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                  {addressSearching && osmSuggestions.length === 0 && (
+                    <div className="px-3 py-2 text-[11px] text-slate-500 flex items-center gap-2">
+                      <Loader2 className="w-3 h-3 animate-spin text-indigo-600" />
+                      <span>Searching map addresses...</span>
+                    </div>
+                  )}
+                  {combinedSuggestions.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => selectAddressSuggestion(item)}
+                      className="w-full text-left px-3 py-2 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 flex items-start gap-2 cursor-pointer"
+                    >
+                      <MapPin
+                        className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${
+                          item.source === 'osm'
+                            ? 'text-indigo-600 dark:text-indigo-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] font-bold text-slate-900 dark:text-white truncate">
+                          {item.shortLabel}
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                          {item.fullLabel}
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
@@ -809,6 +1258,306 @@ export const RecordModal: React.FC<RecordModalProps> = ({
               )}
             </div>
           )}
+
+          {/* Assigned Team Members & Rights (Project / Order Book only) */}
+          {type === 'project' && (
+            <div className="p-3.5 border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <UserPlus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                    Assigned Team Members ({activeTeamMembers.length})
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Assignee: <strong className="text-slate-700 dark:text-slate-200">{rep}</strong>
+                  </span>
+                  {record && record.rep !== currentUser.name && myTeamAccess && (
+                    <span
+                      className={`px-1.5 py-0.5 font-bold uppercase ${
+                        myTeamAccess === 'edit'
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      Your access: {myTeamAccess === 'edit' ? 'Write' : 'View'}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {canManageTeamMembers ? (
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <select
+                    aria-label="Select team member to assign"
+                    value={pendingTeamMember}
+                    onChange={(e) => setPendingTeamMember(e.target.value)}
+                    disabled={availableTeamUsers.length === 0}
+                    className="flex-1 px-3 py-1.5 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                  >
+                    <option value="">
+                      {availableTeamUsers.length === 0
+                        ? 'All team members assigned'
+                        : 'Select team member...'}
+                    </option>
+                    {availableTeamUsers.map((u) => (
+                      <option key={u.id} value={u.name}>
+                        {u.name} ({u.role})
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex items-center gap-2">
+                    <select
+                      aria-label="Assign viewing or writing rights"
+                      value={pendingTeamAccess}
+                      onChange={(e) => setPendingTeamAccess(e.target.value as TeamMemberAccess)}
+                      className="px-2.5 py-1.5 text-xs font-bold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="view">View Rights</option>
+                      <option value="edit">Write Rights</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!pendingTeamMember}
+                      onClick={handleAddTeamMember}
+                      title="Assign team member"
+                      aria-label="Assign team member"
+                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                  Only the assignee ({rep}) can assign team members or change their View / Write rights.
+                </div>
+              )}
+
+              {activeTeamMembers.length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {activeTeamMembers.map((tm) => {
+                    const memberRole = userRoleLookup.get(tm.name.trim().toLowerCase());
+                    return (
+                      <div
+                        key={tm.name}
+                        className="px-2.5 py-1.5 border border-emerald-200 dark:border-emerald-900 bg-white dark:bg-slate-900 inline-flex items-center gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold text-slate-900 dark:text-white">
+                            {tm.name}
+                          </span>
+                          {memberRole && (
+                            <span className="ml-1 text-[10px] text-slate-400">({memberRole})</span>
+                          )}
+                        </div>
+
+                        {canManageTeamMembers ? (
+                          <div className="inline-flex border border-slate-200 dark:border-slate-700">
+                            <button
+                              type="button"
+                              onClick={() => handleChangeTeamMemberAccess(tm.name, 'view')}
+                              className={`px-2 py-0.5 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer ${
+                                tm.access === 'view'
+                                  ? 'bg-slate-700 text-white dark:bg-slate-200 dark:text-slate-900'
+                                  : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <Eye className="w-2.5 h-2.5" />
+                              <span>View</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleChangeTeamMemberAccess(tm.name, 'edit')}
+                              className={`px-2 py-0.5 text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer ${
+                                tm.access === 'edit'
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <Pencil className="w-2.5 h-2.5" />
+                              <span>Write</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <span
+                            className={`px-1.5 py-0.5 text-[10px] font-bold uppercase inline-flex items-center gap-1 ${
+                              tm.access === 'edit'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                            }`}
+                          >
+                            {tm.access === 'edit' ? (
+                              <Pencil className="w-2.5 h-2.5" />
+                            ) : (
+                              <Eye className="w-2.5 h-2.5" />
+                            )}
+                            <span>{tm.access === 'edit' ? 'Write' : 'View'}</span>
+                          </span>
+                        )}
+
+                        {canManageTeamMembers && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveTeamMember(tm.name)}
+                            aria-label={`Remove ${tm.name}`}
+                            title={`Remove ${tm.name}`}
+                            className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-400">
+                  No additional team members assigned to this project yet.
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Connected Contacts (for both Leads and Projects) */}
+          <div className="p-3.5 border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                <span className="text-xs font-black uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                  Connected Contacts ({connectedContactsList.length})
+                </span>
+              </div>
+              <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                {type === 'lead'
+                  ? 'Linked to this lead (only associated projects log onto contacts)'
+                  : 'Logged on each connected contact as an associated project'}
+              </span>
+            </div>
+
+            {editable && (
+              <div ref={contactSearchContainerRef} className="relative">
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={contactSearch}
+                      onFocus={() => {
+                        if (contactSearch.trim().length > 0 && !pendingContactId) {
+                          setShowContactDropdown(true);
+                        }
+                      }}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setContactSearch(val);
+                        setPendingContactId('');
+                        setShowContactDropdown(val.trim().length > 0);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddContactToRecord();
+                        } else if (e.key === 'Escape') {
+                          setShowContactDropdown(false);
+                        }
+                      }}
+                      placeholder="Search existing contacts by name, firm, or role..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!resolvedContactToAdd}
+                    onClick={handleAddContactToRecord}
+                    title="Add selected contact"
+                    aria-label="Add selected contact"
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add</span>
+                  </button>
+                </div>
+
+                {showContactDropdown && contactSearch.trim().length > 0 && (
+                  <div className="absolute z-30 left-0 right-0 mt-1 max-h-44 overflow-y-auto border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl divide-y divide-slate-100 dark:divide-slate-800">
+                    {filteredContactsPicker.length > 0 ? (
+                      filteredContactsPicker.slice(0, 8).map((c) => {
+                        const reps = Array.isArray(c.salesReps) ? c.salesReps : [];
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => {
+                              setPendingContactId(c.id);
+                              setContactSearch(
+                                `${c.name}${c.company ? ` · ${c.company}` : ''}`
+                              );
+                              setShowContactDropdown(false);
+                            }}
+                            className="w-full text-left px-3 py-2 flex items-center justify-between gap-2 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-bold text-slate-900 dark:text-white truncate">
+                                {c.name}{' '}
+                                <span className="font-normal text-slate-500">
+                                  · {c.company || 'No firm'}
+                                </span>
+                              </div>
+                              {reps.length > 0 && (
+                                <div className="text-[10px] text-slate-400 truncate">
+                                  Sales: {reps.join(', ')}
+                                </div>
+                              )}
+                            </div>
+                            <span className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 shrink-0">
+                              {c.role || 'Stakeholder'}
+                            </span>
+                          </button>
+                        );
+                      })
+                    ) : (
+                      <div className="px-3 py-2 text-[11px] text-slate-400 text-center">
+                        No matching contacts found.
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {connectedContactsList.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {connectedContactsList.map((c) => (
+                  <span
+                    key={c.id}
+                    className="px-2.5 py-1.5 text-xs font-bold border bg-indigo-600 border-indigo-600 text-white inline-flex items-center gap-1.5"
+                  >
+                    <Check className="w-3 h-3 shrink-0" />
+                    <span>
+                      {c.name}
+                      {c.company ? ` · ${c.company}` : ''}
+                    </span>
+                    {editable && (
+                      <button
+                        type="button"
+                        onClick={() => toggleContactConnection(c.id)}
+                        aria-label={`Disconnect ${c.name}`}
+                        title={`Remove ${c.name}`}
+                        className="ml-0.5 text-indigo-200 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <div className="text-[11px] text-slate-400">No contacts connected yet.</div>
+            )}
+          </div>
 
           <div>
             <label className="block font-bold uppercase tracking-wider text-slate-500 mb-1">

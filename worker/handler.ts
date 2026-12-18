@@ -7,17 +7,24 @@ import type {
   CRMUser,
   MapProvider,
   ProjectCallOff,
+  ProjectTeamMember,
   RolePolicies,
   TaskPriority,
   UserRole,
 } from '../src/types/crm';
 import {
+  canUserEditRecord,
+  canUserViewRecord,
   createDefaultState,
   DEFAULT_ROLE_POLICIES,
   DEFAULT_SUPPLIERS,
   DEFAULT_USERS,
+  getProjectTeamMemberAccess,
   getRolePermissions,
+  isTaskAssignedTo,
   mergeRolePolicies,
+  normalizeProjectTeamMembers,
+  normalizeTaskAssignees,
 } from '../src/data/crmData';
 
 export interface D1PreparedStatement {
@@ -86,6 +93,8 @@ interface RecordRow {
   call_offs_json: string;
   archived: number;
   notes: string;
+  contact_ids_json?: string;
+  team_members_json?: string;
 }
 
 interface ContactRow {
@@ -95,6 +104,7 @@ interface ContactRow {
   role: string;
   email: string;
   phone: string;
+  sales_reps_json?: string;
 }
 
 interface TaskRow {
@@ -102,6 +112,7 @@ interface TaskRow {
   text: string;
   due_date: string;
   assignee: string;
+  assignees_json?: string;
   priority: string;
   source: string;
   done: number;
@@ -289,6 +300,8 @@ async function ensureSchema(db: D1Database): Promise<void> {
       call_offs_json TEXT NOT NULL DEFAULT '[]',
       archived INTEGER NOT NULL DEFAULT 0,
       notes TEXT NOT NULL DEFAULT '',
+      contact_ids_json TEXT NOT NULL DEFAULT '[]',
+      team_members_json TEXT NOT NULL DEFAULT '[]',
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_crm_records_type_archived ON crm_records(type, archived)`),
@@ -300,6 +313,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
       role TEXT NOT NULL DEFAULT '',
       email TEXT NOT NULL DEFAULT '',
       phone TEXT NOT NULL DEFAULT '',
+      sales_reps_json TEXT NOT NULL DEFAULT '[]',
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`),
     db.prepare(`CREATE TABLE IF NOT EXISTS crm_tasks (
@@ -307,6 +321,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
       text TEXT NOT NULL,
       due_date TEXT NOT NULL DEFAULT '',
       assignee TEXT NOT NULL DEFAULT '',
+      assignees_json TEXT NOT NULL DEFAULT '[]',
       priority TEXT NOT NULL DEFAULT 'Normal',
       source TEXT NOT NULL DEFAULT 'Manual',
       done INTEGER NOT NULL DEFAULT 0,
@@ -342,17 +357,49 @@ async function ensureSchema(db: D1Database): Promise<void> {
     )`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_crm_sessions_expires_at ON crm_sessions(expires_at)`),
   ]);
+
+  // Ensure new link columns exist on pre-existing D1 databases
+  const [recCols, cntCols, taskCols] = await Promise.all([
+    db.prepare(`PRAGMA table_info(crm_records)`).all<{ name: string }>(),
+    db.prepare(`PRAGMA table_info(crm_contacts)`).all<{ name: string }>(),
+    db.prepare(`PRAGMA table_info(crm_tasks)`).all<{ name: string }>(),
+  ]);
+  if (!recCols.results.some((c) => c.name === 'contact_ids_json')) {
+    await db
+      .prepare(`ALTER TABLE crm_records ADD COLUMN contact_ids_json TEXT NOT NULL DEFAULT '[]'`)
+      .run();
+  }
+  if (!recCols.results.some((c) => c.name === 'team_members_json')) {
+    await db
+      .prepare(`ALTER TABLE crm_records ADD COLUMN team_members_json TEXT NOT NULL DEFAULT '[]'`)
+      .run();
+  }
+  if (!cntCols.results.some((c) => c.name === 'sales_reps_json')) {
+    await db
+      .prepare(`ALTER TABLE crm_contacts ADD COLUMN sales_reps_json TEXT NOT NULL DEFAULT '[]'`)
+      .run();
+  }
+  if (!taskCols.results.some((c) => c.name === 'assignees_json')) {
+    await db
+      .prepare(`ALTER TABLE crm_tasks ADD COLUMN assignees_json TEXT NOT NULL DEFAULT '[]'`)
+      .run();
+  }
 }
 
 function buildRecordUpsertStatement(db: D1Database, r: CRMRecord): D1PreparedStatement {
   const recordType = r.type === 'project' ? 'project' : 'lead';
+  const contactIds = Array.isArray(r.contactIds)
+    ? r.contactIds.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 100)
+    : [];
+  const teamMembers =
+    recordType === 'project' ? normalizeProjectTeamMembers(r.teamMembers, r.rep).slice(0, 50) : [];
   return db
     .prepare(
       `INSERT INTO crm_records (
         id, ref, type, name, client, stage, supplier, rep, location,
         lat, lng, value, probability, target_date, call_offs_enabled,
-        call_offs_json, archived, notes, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        call_offs_json, archived, notes, contact_ids_json, team_members_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(id) DO UPDATE SET
         ref = excluded.ref,
         type = excluded.type,
@@ -371,6 +418,8 @@ function buildRecordUpsertStatement(db: D1Database, r: CRMRecord): D1PreparedSta
         call_offs_json = excluded.call_offs_json,
         archived = excluded.archived,
         notes = excluded.notes,
+        contact_ids_json = excluded.contact_ids_json,
+        team_members_json = excluded.team_members_json,
         updated_at = datetime('now')`
     )
     .bind(
@@ -391,7 +440,9 @@ function buildRecordUpsertStatement(db: D1Database, r: CRMRecord): D1PreparedSta
       r.callOffsEnabled ? 1 : 0,
       JSON.stringify(Array.isArray(r.callOffs) ? r.callOffs : []),
       r.archived ? 1 : 0,
-      String(r.notes || '').slice(0, 4000)
+      String(r.notes || '').slice(0, 4000),
+      JSON.stringify(contactIds),
+      JSON.stringify(teamMembers)
     );
 }
 
@@ -434,41 +485,6 @@ async function ensureSeeded(db: D1Database): Promise<void> {
         JSON.stringify(def.settings.rolePolicies)
       )
   );
-
-  def.projects.forEach((r) => stmts.push(buildRecordUpsertStatement(db, r)));
-
-  def.contacts.forEach((c) => {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO crm_contacts (id, name, company, role, email, phone)
-           VALUES (?, ?, ?, ?, ?, ?)`
-        )
-        .bind(c.id, c.name, c.company, c.role, c.email, c.phone)
-    );
-  });
-
-  def.tasks.forEach((t) => {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO crm_tasks (id, text, due_date, assignee, priority, source, done)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
-        )
-        .bind(t.id, t.text, t.dueDate, t.assignee, t.priority, t.source, t.done ? 1 : 0)
-    );
-  });
-
-  def.notifications.forEach((n) => {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO crm_notifications (id, title, message, read, date)
-           VALUES (?, ?, ?, ?, ?)`
-        )
-        .bind(n.id, n.title, n.message, n.read ? 1 : 0, n.date)
-    );
-  });
 
   await runBatched(db, stmts);
 }
@@ -519,10 +535,12 @@ async function loadUsersAndSettings(db: D1Database): Promise<{
 }
 
 function mapRecordRow(row: RecordRow): CRMRecord {
+  const type = row.type === 'project' ? 'project' : 'lead';
+  const rawTeam = safeJsonParse<ProjectTeamMember[]>(row.team_members_json, []);
   return {
     id: row.id,
     ref: row.ref,
-    type: row.type === 'project' ? 'project' : 'lead',
+    type,
     name: row.name,
     client: row.client,
     stage: row.stage,
@@ -538,6 +556,8 @@ function mapRecordRow(row: RecordRow): CRMRecord {
     callOffs: safeJsonParse<ProjectCallOff[]>(row.call_offs_json, []),
     archived: Boolean(row.archived),
     notes: row.notes || '',
+    contactIds: safeJsonParse<string[]>(row.contact_ids_json, []),
+    teamMembers: type === 'project' ? normalizeProjectTeamMembers(rawTeam, row.rep) : [],
   };
 }
 
@@ -806,29 +826,27 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
 
     if (path === '/api/crm/state' && method === 'GET') {
       const [recRes, contactRes, taskRes, notifRes] = await Promise.all([
-        perms.recordViewScope === 'own'
-          ? db.prepare('SELECT * FROM crm_records WHERE rep = ?').bind(auth.user.name).all<RecordRow>()
-          : db.prepare('SELECT * FROM crm_records').all<RecordRow>(),
+        db.prepare('SELECT * FROM crm_records').all<RecordRow>(),
         perms.viewContacts
           ? db.prepare('SELECT * FROM crm_contacts').all<ContactRow>()
           : Promise.resolve({ results: [] as ContactRow[] }),
-        perms.taskViewScope === 'own'
-          ? db.prepare('SELECT * FROM crm_tasks WHERE assignee = ?').bind(auth.user.name).all<TaskRow>()
-          : db.prepare('SELECT * FROM crm_tasks').all<TaskRow>(),
+        db.prepare('SELECT * FROM crm_tasks').all<TaskRow>(),
         db.prepare('SELECT * FROM crm_notifications').all<NotificationRow>(),
       ]);
 
-      const projects = (recRes.results || []).map((row) => {
-        const rec = mapRecordRow(row);
-        if (!perms.canSeeFinancials) {
-          return {
-            ...rec,
-            value: 0,
-            callOffs: rec.callOffs.map((c) => ({ ...c, value: 0 })),
-          };
-        }
-        return rec;
-      });
+      const projects = (recRes.results || [])
+        .map((row) => mapRecordRow(row))
+        .filter((rec) => canUserViewRecord(rec, auth.user.name, perms.recordViewScope))
+        .map((rec) => {
+          if (!perms.canSeeFinancials) {
+            return {
+              ...rec,
+              value: 0,
+              callOffs: rec.callOffs.map((c) => ({ ...c, value: 0 })),
+            };
+          }
+          return rec;
+        });
 
       const contacts: CRMContact[] = (contactRes.results || []).map((c) => ({
         id: c.id,
@@ -837,17 +855,29 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
         role: c.role,
         email: c.email,
         phone: c.phone,
+        salesReps: safeJsonParse<string[]>(c.sales_reps_json, []),
       }));
 
-      const tasks: CRMTask[] = (taskRes.results || []).map((t) => ({
-        id: t.id,
-        text: t.text,
-        dueDate: t.due_date,
-        assignee: t.assignee,
-        priority: (VALID_PRIORITIES.has(t.priority) ? t.priority : 'Normal') as TaskPriority,
-        source: t.source || 'Manual',
-        done: Boolean(t.done),
-      }));
+      const tasks: CRMTask[] = (taskRes.results || [])
+        .map((t) => {
+          const list = normalizeTaskAssignees(
+            safeJsonParse<string[]>(t.assignees_json, []),
+            t.assignee
+          );
+          return {
+            id: t.id,
+            text: t.text,
+            dueDate: t.due_date,
+            assignee: list.join(', '),
+            assignees: list,
+            priority: (VALID_PRIORITIES.has(t.priority) ? t.priority : 'Normal') as TaskPriority,
+            source: t.source || 'Manual',
+            done: Boolean(t.done),
+          };
+        })
+        .filter((t) =>
+          perms.taskViewScope === 'own' ? isTaskAssignedTo(t, auth.user.name) : true
+        );
 
       const notifications: CRMNotification[] = (notifRes.results || []).map((n) => ({
         id: n.id,
@@ -960,13 +990,17 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       // 2. Projects & Leads (RBAC-scoped upsert; preserves out-of-scope records)
       if (Array.isArray(payload.projects)) {
         const existingRes = await db
-          .prepare('SELECT id, rep, value, call_offs_enabled, call_offs_json, archived FROM crm_records')
+          .prepare(
+            'SELECT id, type, rep, value, call_offs_enabled, call_offs_json, team_members_json, archived FROM crm_records'
+          )
           .all<{
             id: string;
+            type: string;
             rep: string;
             value: number;
             call_offs_enabled: number;
             call_offs_json: string;
+            team_members_json?: string;
             archived: number;
           }>();
         const existingMap = new Map(existingRes.results.map((r) => [r.id, r]));
@@ -980,29 +1014,51 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
 
           if (!existing) {
             if (!perms.createRecords) continue;
+            const createdRep = perms.reassignConsultant ? r.rep : auth.user.name;
             const created: CRMRecord = {
               ...r,
-              rep: perms.reassignConsultant ? r.rep : auth.user.name,
+              rep: createdRep,
               callOffsEnabled: perms.editCallOffs ? Boolean(r.callOffsEnabled) : false,
               callOffs: perms.editCallOffs && Array.isArray(r.callOffs) ? r.callOffs : [],
               archived: perms.archiveAndCompleteRecords ? Boolean(r.archived) : false,
+              teamMembers:
+                r.type === 'project'
+                  ? normalizeProjectTeamMembers(r.teamMembers, createdRep)
+                  : [],
             };
             stmts.push(buildRecordUpsertStatement(db, created));
           } else {
-            const canEdit =
-              perms.editScope === 'all' ||
-              (perms.editScope === 'own' && existing.rep === auth.user.name);
+            const existingType = existing.type === 'project' ? 'project' : 'lead';
+            const existingTeamMembers = normalizeProjectTeamMembers(
+              safeJsonParse<ProjectTeamMember[]>(existing.team_members_json, []),
+              existing.rep
+            );
+            const isTeamWrite =
+              getProjectTeamMemberAccess(
+                { type: existingType, teamMembers: existingTeamMembers },
+                auth.user.name
+              ) === 'edit';
+            const canEdit = canUserEditRecord(
+              { type: existingType, rep: existing.rep, teamMembers: existingTeamMembers },
+              auth.user.name,
+              perms.editScope
+            );
             if (!canEdit) continue;
 
+            const nextRep = perms.reassignConsultant ? r.rep : existing.rep;
+            const canManageTeamMembers =
+              existingType === 'project' &&
+              (existing.rep === auth.user.name || perms.editScope === 'all');
+            const canEditCallOffsHere = perms.editCallOffs || isTeamWrite;
             const existingCallOffs = safeJsonParse<ProjectCallOff[]>(existing.call_offs_json, []);
             const merged: CRMRecord = {
               ...r,
-              rep: perms.reassignConsultant ? r.rep : existing.rep,
+              rep: nextRep,
               value: perms.canSeeFinancials ? Number(r.value) || 0 : Number(existing.value) || 0,
-              callOffsEnabled: perms.editCallOffs
+              callOffsEnabled: canEditCallOffsHere
                 ? Boolean(r.callOffsEnabled)
                 : Boolean(existing.call_offs_enabled),
-              callOffs: perms.editCallOffs
+              callOffs: canEditCallOffsHere
                 ? Array.isArray(r.callOffs)
                   ? r.callOffs
                   : existingCallOffs
@@ -1010,6 +1066,12 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
               archived: perms.archiveAndCompleteRecords
                 ? Boolean(r.archived)
                 : Boolean(existing.archived),
+              teamMembers:
+                existingType === 'project'
+                  ? canManageTeamMembers
+                    ? normalizeProjectTeamMembers(r.teamMembers, nextRep)
+                    : normalizeProjectTeamMembers(existingTeamMembers, nextRep)
+                  : [],
             };
             stmts.push(buildRecordUpsertStatement(db, merged));
           }
@@ -1031,8 +1093,8 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
       // 3. Tasks (RBAC-scoped)
       if (Array.isArray(payload.tasks) && perms.createAndEditTasks) {
         const existingTasksRes = await db
-          .prepare('SELECT id, assignee FROM crm_tasks')
-          .all<{ id: string; assignee: string }>();
+          .prepare('SELECT id, assignee, assignees_json FROM crm_tasks')
+          .all<{ id: string; assignee: string; assignees_json?: string }>();
         const existingTaskMap = new Map(existingTasksRes.results.map((t) => [t.id, t]));
         const incomingTaskIds = new Set<string>();
 
@@ -1041,23 +1103,55 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
           const id = String(t.id).trim();
           incomingTaskIds.add(id);
           const existing = existingTaskMap.get(id);
+          const existingAssignees = existing
+            ? normalizeTaskAssignees(
+                safeJsonParse<string[]>(existing.assignees_json, []),
+                existing.assignee
+              )
+            : [];
+          const incomingAssignees = normalizeTaskAssignees(
+            t.assignees,
+            t.assignee,
+            auth.user.name
+          );
           if (perms.taskViewScope === 'own') {
-            if (existing && existing.assignee !== auth.user.name) continue;
-            if (!existing && t.assignee !== auth.user.name && !perms.assignTasksToTeam) continue;
+            if (
+              existing &&
+              !isTaskAssignedTo(
+                { assignee: existing.assignee, assignees: existingAssignees },
+                auth.user.name
+              )
+            ) {
+              continue;
+            }
+            if (
+              !existing &&
+              !isTaskAssignedTo(
+                { assignee: incomingAssignees.join(', '), assignees: incomingAssignees },
+                auth.user.name
+              ) &&
+              !perms.assignTasksToTeam
+            ) {
+              continue;
+            }
           }
-          const assignee = perms.assignTasksToTeam
-            ? String(t.assignee || auth.user.name)
-            : existing?.assignee || auth.user.name;
+          const finalAssignees = perms.assignTasksToTeam
+            ? incomingAssignees.slice(0, 50)
+            : existing
+            ? existingAssignees
+            : [auth.user.name];
+          const assignee = finalAssignees.join(', ');
           const priority = VALID_PRIORITIES.has(t.priority) ? t.priority : 'Normal';
           stmts.push(
             db
               .prepare(
-                `INSERT INTO crm_tasks (id, text, due_date, assignee, priority, source, done, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                `INSERT INTO crm_tasks (id, text, due_date, assignee, assignees_json, priority, source, done, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                  ON CONFLICT(id) DO UPDATE SET
                    text = excluded.text,
                    due_date = excluded.due_date,
                    assignee = excluded.assignee,
+                   assignees_json = excluded.assignees_json,
                    priority = excluded.priority,
                    source = excluded.source,
                    done = excluded.done,
@@ -1067,7 +1161,8 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
                 id.slice(0, 80),
                 String(t.text).slice(0, 500),
                 String(t.dueDate || '').slice(0, 30),
-                assignee.slice(0, 120),
+                assignee.slice(0, 500),
+                JSON.stringify(finalAssignees),
                 priority,
                 String(t.source || 'Manual').slice(0, 60),
                 t.done ? 1 : 0
@@ -1078,7 +1173,19 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
         if (perms.deleteTasks) {
           for (const existing of existingTasksRes.results) {
             if (incomingTaskIds.has(existing.id)) continue;
-            if (perms.taskViewScope === 'own' && existing.assignee !== auth.user.name) continue;
+            const existingAssignees = normalizeTaskAssignees(
+              safeJsonParse<string[]>(existing.assignees_json, []),
+              existing.assignee
+            );
+            if (
+              perms.taskViewScope === 'own' &&
+              !isTaskAssignedTo(
+                { assignee: existing.assignee, assignees: existingAssignees },
+                auth.user.name
+              )
+            ) {
+              continue;
+            }
             stmts.push(db.prepare('DELETE FROM crm_tasks WHERE id = ?').bind(existing.id));
           }
         }
@@ -1095,17 +1202,21 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
           if (!c || !String(c.id || '').trim() || !String(c.name || '').trim()) continue;
           const id = String(c.id).trim();
           incomingContactIds.add(id);
+          const salesReps = Array.isArray(c.salesReps)
+            ? c.salesReps.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 50)
+            : [];
           stmts.push(
             db
               .prepare(
-                `INSERT INTO crm_contacts (id, name, company, role, email, phone, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                `INSERT INTO crm_contacts (id, name, company, role, email, phone, sales_reps_json, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
                  ON CONFLICT(id) DO UPDATE SET
                    name = excluded.name,
                    company = excluded.company,
                    role = excluded.role,
                    email = excluded.email,
                    phone = excluded.phone,
+                   sales_reps_json = excluded.sales_reps_json,
                    updated_at = datetime('now')`
               )
               .bind(
@@ -1114,7 +1225,8 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
                 String(c.company || '').slice(0, 160),
                 String(c.role || '').slice(0, 120),
                 String(c.email || '').slice(0, 160),
-                String(c.phone || '').slice(0, 60)
+                String(c.phone || '').slice(0, 60),
+                JSON.stringify(salesReps)
               )
           );
         }
@@ -1156,59 +1268,6 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
         await runBatched(db, stmts);
       }
       return jsonResponse({ ok: true });
-    }
-
-    if (path === '/api/crm/seed' && method === 'POST') {
-      if (auth.user.role !== 'Admin' || !perms.manageSettingsAndUsers) {
-        return jsonResponse({ error: 'Only Admin can reset demo workspace data.' }, 403);
-      }
-      const def = createDefaultState(auth.settings);
-      const stmts: D1PreparedStatement[] = [
-        db.prepare('DELETE FROM crm_records'),
-        db.prepare('DELETE FROM crm_contacts'),
-        db.prepare('DELETE FROM crm_tasks'),
-        db.prepare('DELETE FROM crm_notifications'),
-      ];
-      def.projects.forEach((r) => stmts.push(buildRecordUpsertStatement(db, r)));
-      def.contacts.forEach((c) => {
-        stmts.push(
-          db
-            .prepare(
-              `INSERT INTO crm_contacts (id, name, company, role, email, phone)
-               VALUES (?, ?, ?, ?, ?, ?)`
-            )
-            .bind(c.id, c.name, c.company, c.role, c.email, c.phone)
-        );
-      });
-      def.tasks.forEach((t) => {
-        stmts.push(
-          db
-            .prepare(
-              `INSERT INTO crm_tasks (id, text, due_date, assignee, priority, source, done)
-               VALUES (?, ?, ?, ?, ?, ?, ?)`
-            )
-            .bind(t.id, t.text, t.dueDate, t.assignee, t.priority, t.source, t.done ? 1 : 0)
-        );
-      });
-      def.notifications.forEach((n) => {
-        stmts.push(
-          db
-            .prepare(
-              `INSERT INTO crm_notifications (id, title, message, read, date)
-               VALUES (?, ?, ?, ?, ?)`
-            )
-            .bind(n.id, n.title, n.message, n.read ? 1 : 0, n.date)
-        );
-      });
-      await runBatched(db, stmts);
-
-      return jsonResponse({
-        projects: def.projects,
-        contacts: def.contacts,
-        tasks: def.tasks,
-        notifications: def.notifications,
-        settings: auth.settings,
-      });
     }
 
     return jsonResponse({ error: 'API route not found.' }, 404);

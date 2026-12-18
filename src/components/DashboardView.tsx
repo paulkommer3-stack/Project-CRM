@@ -85,6 +85,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const wonTotalCount = wipProjects.length + recentlySupplied.length + completedProjects.length;
   const lostTotalCount = lostRecords.length;
 
+  const completedVal = completedProjects.reduce((s, r) => s + (Number(r.value) || 0), 0);
+  const lostVal = lostRecords.reduce((s, r) => s + (Number(r.value) || 0), 0);
+  const closedValTotal = completedVal + lostVal;
+  const conversionRateByValue =
+    closedValTotal > 0 ? (completedVal / closedValTotal) * 100 : null;
+  const closedCountTotal = completedProjects.length + lostRecords.length;
+  const conversionRateByCount =
+    closedCountTotal > 0 ? (completedProjects.length / closedCountTotal) * 100 : null;
+
   const overdueItems = useMemo(
     () => visibleActiveRecords.filter(isProjectOverdue).filter(filterFY),
     [visibleActiveRecords, fyFilter]
@@ -192,13 +201,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <div>
               <div className="text-[11px] font-bold uppercase tracking-widest text-indigo-200">
-                Contract Local Assistant ({currentUser.role})
+                Local Assistant
               </div>
               <h2 className="text-base sm:text-lg font-black tracking-tight">
                 How can I assist you today?
               </h2>
               <p className="text-xs text-indigo-100/90 mt-0.5">
-                Query your Western Cape CRM records offline or jump straight into an action below.
+                Search your pipeline, leads, and projects offline or jump straight into an action below.
               </p>
             </div>
           </div>
@@ -211,7 +220,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   className="px-3 py-2 bg-white/15 hover:bg-white/25 text-white text-xs font-bold transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <PhoneForwarded className="w-3.5 h-3.5" />
-                  <span>Follow ups</span>
+                  <span>
+                    Closing deals (
+                    {
+                      visibleActiveRecords.filter(
+                        (r) => r.type === 'lead' && formatStageDisplay(r.stage) === 'Negotiating'
+                      ).length
+                    }
+                    )
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -219,7 +236,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   className="px-3 py-2 bg-white/15 hover:bg-white/25 text-white text-xs font-bold transition-colors flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <AlertCircle className="w-3.5 h-3.5" />
-                  <span>Overdue</span>
+                  <span>Overdue ({overdueItems.length})</span>
                 </button>
                 {canEditTasks && (
                   <button
@@ -281,8 +298,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       <div
         className={
           isBasicView
-            ? 'grid grid-cols-1 sm:grid-cols-2 gap-4'
-            : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4'
+            ? 'grid grid-cols-1 sm:grid-cols-3 gap-4'
+            : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4'
         }
       >
         <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
@@ -346,6 +363,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </>
         )}
+
+        <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            Conversion Rate
+          </div>
+          <div className="text-2xl font-black text-teal-600 dark:text-teal-400 mt-1 font-mono tabular-nums">
+            {conversionRateByValue !== null ? `${conversionRateByValue.toFixed(1)}%` : '—'}
+          </div>
+          <div className="text-xs text-slate-500 mt-1">
+            Value:{' '}
+            <span className="font-mono font-semibold sensitive-value">
+              {formatZAR(completedVal)}
+            </span>{' '}
+            completed vs{' '}
+            <span className="font-mono font-semibold sensitive-value">
+              {formatZAR(lostVal)}
+            </span>{' '}
+            lost
+          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 font-mono tabular-nums">
+            Count: {completedProjects.length} completed vs {lostTotalCount} lost (
+            {conversionRateByCount !== null ? `${conversionRateByCount.toFixed(0)}%` : '—'})
+          </div>
+        </div>
       </div>
 
       {/* Dashboard Lower Grid */}

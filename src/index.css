@@ -2,9 +2,14 @@
 @custom-variant dark (&:where(.dark, .dark *));
 @import "leaflet/dist/leaflet.css";
 
+html,
 body {
   font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-  overflow-x: hidden;
+  overflow-x: clip;
+}
+
+#mobile-bottom-nav {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 .font-mono,
@@ -23,6 +28,7 @@ body.privacy-blur .sensitive-value {
 /* Automatic 2-minute inactivity screen blur */
 body.inactivity-blur #app-header,
 body.inactivity-blur #app-shell,
+body.inactivity-blur #mobile-bottom-nav,
 body.inactivity-blur #welcome-screen,
 body.inactivity-blur #record-modal,
 body.inactivity-blur #assistant-drawer {
